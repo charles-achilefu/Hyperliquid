@@ -1,11 +1,6 @@
 //! Position Sizing: Kelly-ATR-Liquidity Adaptive Model
 //! Uses Nautilus instrument precision and account state
 
-use nautilus_models::{
-    instrument::Instrument,
-    price::Price,
-    quantity::Quantity,
-};
 use pyo3::prelude::*;
 
 #[pyclass]
@@ -29,49 +24,32 @@ impl PositionSizer {
         }
     }
 
-    /// Calculate position size using Kelly-ATR-Liquidity model
-    /// Returns quantity in base currency units
+    /// Calculate position size using Kelly-ATR-Liquidity model (simplified version)
+    /// Returns position size as a percentage of account balance
+    /// Note: Returns 0.0 for negative edge conditions (no trade)
     fn calculate_size(
         &self,
-        instrument: &Instrument,
-        entry_price: f64,
-        stop_loss: f64,
-        atr: f64,
+        stop_distance: f64,
         win_rate: f64,
         avg_win_loss_ratio: f64,
         volume_24h: f64,
     ) -> PyResult<f64> {
-        if entry_price <= 0.0 || stop_loss <= 0.0 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "Invalid price values"
-            ));
+        if stop_distance <= 0.0 {
+            return Ok(0.0); // No trade if stop distance is zero
         }
 
-        let risk_amount = self.account_balance * self.max_risk_per_trade;
-        let price_risk = (entry_price - stop_loss).abs();
-
-        if price_risk == 0.0 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "Stop loss equals entry price"
-            ));
-        }
-
-        // Base position size from risk amount
-        let base_size = risk_amount / price_risk;
+        // Base risk from stop distance (inverse relationship)
+        let base_risk = self.max_risk_per_trade / stop_distance;
 
         // Kelly criterion adjustment
         let kelly = self.calculate_kelly(win_rate, avg_win_loss_ratio);
-        let kelly_adjusted = base_size * kelly;
-
-        // ATR volatility adjustment (reduce size in high volatility)
-        let atr_ratio = atr / entry_price;
-        let vol_adjustment = if atr_ratio > 0.05 {
-            0.5 // High volatility: halve position
-        } else if atr_ratio > 0.03 {
-            0.75
-        } else {
-            1.0
-        };
+        
+        // If Kelly is zero (negative edge), return 0.0 to signal no trade
+        if kelly <= 0.0 {
+            return Ok(0.0);
+        }
+        
+        let kelly_adjusted = base_risk * kelly;
 
         // Liquidity adjustment (based on 24h volume)
         let liq_adjustment = if volume_24h < 1_000_000.0 {
@@ -84,13 +62,9 @@ impl PositionSizer {
             1.0
         };
 
-        let final_size = kelly_adjusted * vol_adjustment * liq_adjustment;
+        let final_size = kelly_adjusted * liq_adjustment;
 
-        // Round to instrument precision
-        let lot_size = instrument.lot_size.as_f64();
-        let rounded_size = (final_size / lot_size).floor() * lot_size;
-
-        Ok(rounded_size.max(lot_size)) // Minimum 1 lot
+        Ok(final_size.clamp(0.005, 0.05)) // Clamp between 0.5% and 5%
     }
 
     /// Calculate Kelly fraction
@@ -102,8 +76,10 @@ impl PositionSizer {
         // Kelly formula: W - (1-W)/R
         let raw_kelly = win_rate - (1.0 - win_rate) / win_loss_ratio;
         
+        // Clamp negative Kelly to zero (no trade on negative expectation)
         // Apply fractional Kelly (more conservative)
-        (raw_kelly * self.kelly_fraction).clamp(0.05, 0.5)
+        let kelly_value = raw_kelly.max(0.0) * self.kelly_fraction;
+        kelly_value.clamp(0.0, 0.5) // Allow zero for negative edge cases
     }
 
     /// Update account balance

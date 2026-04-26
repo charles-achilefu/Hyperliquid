@@ -92,11 +92,11 @@ class MftSwingScalpStrategy(Strategy):
             self.circuit_breaker = None
 
         # State tracking
-        self._bars_5m: dict[BarType, list[Bar]] = {bt: [] for bt in bar_types_5m}
-        self._bars_15m: dict[BarType, list[Bar]] = {bt: [] for bt in bar_types_15m}
-        self._bars_1h: dict[BarType, list[Bar]] = {bt: [] for bt in bar_types_1h}
-        # Replace Python list with deque for O(1) pops (GAP-PY1)
         from collections import deque
+        self._bars_5m: dict[BarType, deque[Bar]] = {bt: deque(maxlen=200) for bt in bar_types_5m}
+        self._bars_15m: dict[BarType, deque[Bar]] = {bt: deque(maxlen=200) for bt in bar_types_15m}
+        self._bars_1h: dict[BarType, deque[Bar]] = {bt: deque(maxlen=200) for bt in bar_types_1h}
+        # Replace Python list with deque for O(1) pops (GAP-PY1)
         self._btc_bars: deque[Bar] = deque(maxlen=100)
         self._eth_bars: deque[Bar] = deque(maxlen=100)
         
@@ -113,6 +113,8 @@ class MftSwingScalpStrategy(Strategy):
         
         if RUST_ENGINE_AVAILABLE:
             self.log.info(f"Status: {self.router.get_status()}")
+            # Set starting balance for circuit breaker drawdown calculations
+            self.circuit_breaker.set_starting_balance(self.account_balance)
 
         # Subscribe to all required bar types
         for bar_type in self.bar_types_5m + self.bar_types_15m + self.bar_types_1h:
@@ -129,7 +131,11 @@ class MftSwingScalpStrategy(Strategy):
         """
         Called when a new bar is received.
         Updates Rust engine and generates signals.
+        Also checks for time-based expiry of open positions.
         """
+        # Check time-based expiry for all active positions
+        self._check_time_expiry(bar.ts_event)
+        
         # Store bar in appropriate timeframe bucket
         bar_type = bar.bar_type
         
@@ -150,24 +156,18 @@ class MftSwingScalpStrategy(Strategy):
         if self.router and len(self._btc_bars) > 24 and len(self._eth_bars) > 24:
             try:
                 self.router.update_correlation(self._btc_bars[-1], self._eth_bars[-1])
+                
+                # Check correlation break circuit breaker (Issue 13 fix)
+                if self.circuit_breaker:
+                    old_corr = self.router.corr_detector.prev_correlation if hasattr(self.router, 'corr_detector') else 0.0
+                    new_corr = self.router.corr_detector.current_correlation if hasattr(self.router, 'corr_detector') else 0.0
+                    self.circuit_breaker.check_correlation_break(old_corr, new_corr)
             except Exception as e:
                 self.log.error(f"Correlation update failed: {e}")
 
         # Generate signals on 5m bars
         if bar_type in self._bars_5m and self.router:
             self._check_signals(bar)
-
-    def _update_and_store(self, bar: Bar, storage: list[Bar], timeframe: str) -> None:
-        """Store bar and update Rust engine."""
-        storage.append(bar)
-        if len(storage) > 200:  # Keep last 200 bars
-            storage.pop(0)
-        
-        if self.router:
-            try:
-                self.router.update(bar, timeframe)
-            except Exception as e:
-                self.log.error(f"Engine update failed for {timeframe}: {e}")
 
     def _check_signals(self, trigger_bar: Bar) -> None:
         """Check for trading signals and execute orders."""
@@ -225,9 +225,14 @@ class MftSwingScalpStrategy(Strategy):
 
     def _calculate_atr(self, instrument_id: InstrumentId) -> float:
         """Calculate ATR from stored bars for the specific instrument."""
-        # Get bars for the specific instrument
-        bars_1h = self._bars_1h.get(instrument_id, [])
-        if len(bars_1h) < 15:
+        # Get bars for the specific instrument by iterating dict and matching instrument_id
+        bars_1h = None
+        for bt, bar_deque in self._bars_1h.items():
+            if bt.instrument_id == instrument_id:
+                bars_1h = bar_deque
+                break
+        
+        if bars_1h is None or len(bars_1h) < 15:
             return 0.0
 
         # Simple ATR approximation using True Range
@@ -244,8 +249,13 @@ class MftSwingScalpStrategy(Strategy):
     def _get_volume_24h(self, instrument_id: InstrumentId) -> float:
         """Get 24h volume from bar data (rolling sum of recent bars)."""
         # Use 1H bars to approximate 24h volume (last 24 bars)
-        bars_1h = self._bars_1h.get(instrument_id, [])
-        if len(bars_1h) < 24:
+        bars_1h = None
+        for bt, bar_deque in self._bars_1h.items():
+            if bt.instrument_id == instrument_id:
+                bars_1h = bar_deque
+                break
+        
+        if bars_1h is None or len(bars_1h) < 24:
             # Not enough data, use default
             return 50_000_000.0
         
@@ -258,7 +268,11 @@ class MftSwingScalpStrategy(Strategy):
         return volume_sum if volume_sum > 0 else 50_000_000.0
 
     def _execute_signal(self, signal, instrument) -> None:
-        """Execute order with bracket (TP/SL) and time expiry."""
+        """Execute order with bracket (TP/SL) and time expiry.
+        
+        Implements proper state machine: submit entry only, wait for fill,
+        then size and submit child orders from actual filled quantity.
+        """
         from nautilus_trader.model.enums import TimeInForce, OrderType
         
         # Determine order side
@@ -278,25 +292,8 @@ class MftSwingScalpStrategy(Strategy):
         quantity = risk_amount / price_risk
         quantity = Quantity.from_str(str(round(quantity, instrument.size_precision)))
         
-        # Calculate take-profit levels (scale-out strategy)
-        # TP1 at 1.5R, TP2 at 3.0R
-        r_multiple_tp1 = 1.5
-        r_multiple_tp2 = 3.0
-        
-        if side == OrderSide.BUY:
-            tp1_price = float(entry_price) + (r_multiple_tp1 * price_risk)
-            tp2_price = float(entry_price) + (r_multiple_tp2 * price_risk)
-        else:
-            tp1_price = float(entry_price) - (r_multiple_tp1 * price_risk)
-            tp2_price = float(entry_price) - (r_multiple_tp2 * price_risk)
-        
-        tp1_price_obj = Price.from_str(str(round(tp1_price, instrument.price_precision)))
-        tp2_price_obj = Price.from_str(str(round(tp2_price, instrument.price_precision)))
-        
-        # Split quantity: 50% at TP1, 50% at TP2
-        half_quantity = Quantity.from_str(str(round(float(quantity) * 0.5, instrument.size_precision)))
-        
-        # Store position info for time expiry tracking
+        # Store position info BEFORE submitting entry order
+        # This allows tracking during fill/wait state
         signal_type_str = str(signal.signal_type)
         is_scalp = "Scalp" in signal_type_str
         expiry_ns = 4 * 60 * 60 * 1_000_000_000 if is_scalp else 24 * 60 * 60 * 1_000_000_000  # 4h or 24h
@@ -304,79 +301,47 @@ class MftSwingScalpStrategy(Strategy):
         self._position_info[instrument.id] = {
             "entry_price": float(entry_price),
             "stop_loss": float(stop_loss_price),
-            "take_profit_1": tp1_price,
-            "take_profit_2": tp2_price,
+            "take_profit_1": float(entry_price) + (1.5 * price_risk) if side == OrderSide.BUY else float(entry_price) - (1.5 * price_risk),
+            "take_profit_2": float(entry_price) + (3.0 * price_risk) if side == OrderSide.BUY else float(entry_price) - (3.0 * price_risk),
             "entry_time_ns": self.clock.utc_now().value,
             "expiry_ns": expiry_ns,
             "signal_type": signal_type_str,
             "side": side,
             "quantity": quantity,
-            "half_quantity": half_quantity,
+            "half_quantity": Quantity.from_str(str(round(float(quantity) * 0.5, instrument.size_precision))),
             "tp1_filled": False,
+            "entry_submitted": True,  # Flag: waiting for fill
+            "child_orders_submitted": False,  # Flag: child orders not yet submitted
         }
         
-        # Create bracket orders using OCO (One-Cancels-Other) logic
-        # Entry order (market order for immediate execution)
+        # Submit ONLY entry order first (state machine step 1)
+        # Use IOC (Immediate Or Cancel) for market orders, not GTC
         entry_order = self.order_factory.market(
             instrument_id=instrument.id,
             order_side=side,
             quantity=quantity,
-            time_in_force=TimeInForce.GTC,
+            time_in_force=TimeInForce.IOC,
         )
         
-        # Stop-loss order (stop market)
-        stop_loss_order = self.order_factory.stop_market(
-            instrument_id=instrument.id,
-            order_side=OrderSide.SELL if side == OrderSide.BUY else OrderSide.BUY,
-            quantity=quantity,
-            trigger_price=stop_loss_price,
-            time_in_force=TimeInForce.GTC,
-            reduce_only=True,
-        )
-        
-        # Take-profit 1 order (limit order for 50% position)
-        tp1_order = self.order_factory.limit(
-            instrument_id=instrument.id,
-            order_side=OrderSide.SELL if side == OrderSide.BUY else OrderSide.BUY,
-            quantity=half_quantity,
-            price=tp1_price_obj,
-            time_in_force=TimeInForce.GTC,
-            reduce_only=True,
-        )
-        
-        # Take-profit 2 order (limit order for remaining 50%)
-        tp2_order = self.order_factory.limit(
-            instrument_id=instrument.id,
-            order_side=OrderSide.SELL if side == OrderSide.BUY else OrderSide.BUY,
-            quantity=half_quantity,
-            price=tp2_price_obj,
-            time_in_force=TimeInForce.GTC,
-            reduce_only=True,
-        )
-        
-        # Submit entry order first
         self.submit_order(entry_order)
         
-        # Submit bracket orders (will be activated after entry fills)
-        # Note: In production, use NautilusTrader's OCO order type for atomic submission
-        self.submit_order(stop_loss_order)
-        self.submit_order(tp1_order)
-        self.submit_order(tp2_order)
-        
-        self._active_positions[instrument.id] = True
-        
         self.log.info(
-            f"Bracket order submitted: {signal.signal_type} | "
+            f"Entry order submitted: {signal.signal_type} | "
             f"Entry: {signal.entry_price} | "
             f"SL: {signal.stop_loss} | "
-            f"TP1: {tp1_price:.4f} (50%) | "
-            f"TP2: {tp2_price:.4f} (50%) | "
             f"Qty: {quantity} | "
-            f"Expiry: {expiry_ns // 1_000_000_000}s"
+            f"Waiting for fill before submitting bracket orders"
         )
 
     def on_fill(self, fill) -> None:
-        """Handle order fills - track partial fills and update position state."""
+        """Handle order fills - implement state machine for bracket orders.
+        
+        State machine flow:
+        1. Entry submitted -> wait for fill
+        2. Entry filled -> submit child stop/TP orders sized from actual fill quantity
+        3. TP/SL fills -> track partial closes
+        4. Position closed -> cleanup via on_position_closed
+        """
         instrument_id = fill.instrument_id
         
         # Get position info for this instrument
@@ -391,6 +356,12 @@ class MftSwingScalpStrategy(Strategy):
             f"Price: {fill.last_px} | "
             f"OrderType: {fill.order_type}"
         )
+        
+        # Check if this is the entry fill (child orders not yet submitted)
+        if not pos_info.get("child_orders_submitted", False):
+            # Entry just filled - now submit bracket child orders (state machine step 2)
+            self._submit_bracket_orders(instrument_id, fill.last_qty)
+            return
         
         # Track TP1 fill for trailing stop logic
         if pos_info.get("side") == OrderSide.BUY:
@@ -413,48 +384,87 @@ class MftSwingScalpStrategy(Strategy):
         # Check if position is fully closed (all fills complete)
         # This is handled by on_position_closed callback
 
-    def on_bar(self, bar: Bar) -> None:
-        """
-        Called when a new bar is received.
-        Updates Rust engine and generates signals.
-        Also checks for time-based expiry of open positions.
-        """
-        # Check time-based expiry for all active positions
-        self._check_time_expiry(bar.ts_event)
+    def _submit_bracket_orders(self, instrument_id: InstrumentId, filled_qty) -> None:
+        """Submit stop-loss and take-profit orders after entry fill.
         
-        # Store bar in appropriate timeframe bucket
-        bar_type = bar.bar_type
+        Sizes child orders from actual filled quantity to handle partial fills correctly.
+        """
+        pos_info = self._position_info.get(instrument_id)
+        if not pos_info:
+            return
         
-        if bar_type in self._bars_5m:
-            self._update_and_store(bar, self._bars_5m[bar_type], "5m")
-        elif bar_type in self._bars_15m:
-            self._update_and_store(bar, self._bars_15m[bar_type], "15m")
-        elif bar_type in self._bars_1h:
-            self._update_and_store(bar, self._bars_1h[bar_type], "1h")
-        elif bar_type == self.btc_bar_type:
-            self._btc_bars.append(bar)
-            # No need to pop - deque with maxlen handles this automatically
-        elif bar_type == self.eth_bar_type:
-            self._eth_bars.append(bar)
-            # No need to pop - deque with maxlen handles this automatically
-
-        # Update correlation detector when both BTC and ETH bars arrive
-        if self.router and len(self._btc_bars) > 24 and len(self._eth_bars) > 24:
-            try:
-                self.router.update_correlation(self._btc_bars[-1], self._eth_bars[-1])
-            except Exception as e:
-                self.log.error(f"Correlation update failed: {e}")
-
-        # Generate signals on 5m bars
-        if bar_type in self._bars_5m and self.router:
-            self._check_signals(bar)
+        instrument = self.cache.instrument(instrument_id)
+        if not instrument:
+            self.log.error(f"Instrument not found for {instrument_id}")
+            return
+        
+        side = pos_info["side"]
+        quantity = Quantity.from_str(str(filled_qty))
+        half_quantity = Quantity.from_str(str(round(float(quantity) * 0.5, instrument.size_precision)))
+        
+        stop_loss_price = Price.from_str(str(pos_info["stop_loss"]))
+        tp1_price = Price.from_str(str(round(pos_info["take_profit_1"], instrument.price_precision)))
+        tp2_price = Price.from_str(str(round(pos_info["take_profit_2"], instrument.price_precision)))
+        
+        # Stop-loss order (stop market) - reduce only
+        stop_loss_order = self.order_factory.stop_market(
+            instrument_id=instrument_id,
+            order_side=OrderSide.SELL if side == OrderSide.BUY else OrderSide.BUY,
+            quantity=quantity,
+            trigger_price=stop_loss_price,
+            time_in_force=TimeInForce.GTC,
+            reduce_only=True,
+        )
+        
+        # Take-profit 1 order (limit order for 50% position)
+        tp1_order = self.order_factory.limit(
+            instrument_id=instrument_id,
+            order_side=OrderSide.SELL if side == OrderSide.BUY else OrderSide.BUY,
+            quantity=half_quantity,
+            price=tp1_price,
+            time_in_force=TimeInForce.GTC,
+            reduce_only=True,
+        )
+        
+        # Take-profit 2 order (limit order for remaining 50%)
+        tp2_order = self.order_factory.limit(
+            instrument_id=instrument_id,
+            order_side=OrderSide.SELL if side == OrderSide.BUY else OrderSide.BUY,
+            quantity=half_quantity,
+            price=tp2_price,
+            time_in_force=TimeInForce.GTC,
+            reduce_only=True,
+        )
+        
+        # Submit all bracket orders
+        self.submit_order(stop_loss_order)
+        self.submit_order(tp1_order)
+        self.submit_order(tp2_order)
+        
+        # Update state: child orders now submitted
+        pos_info["child_orders_submitted"] = True
+        self._active_positions[instrument_id] = True
+        
+        self.log.info(
+            f"Bracket orders submitted after entry fill: "
+            f"SL: {pos_info['stop_loss']:.4f} | "
+            f"TP1: {pos_info['take_profit_1']:.4f} (50%) | "
+            f"TP2: {pos_info['take_profit_2']:.4f} (50%) | "
+            f"Qty: {quantity}"
+        )
 
     def _check_time_expiry(self, current_time_ns: int) -> None:
-        """Check and close positions that have exceeded their time expiry."""
+        """Check and close positions that have exceeded their time expiry.
+        
+        Only checks positions where child orders have been submitted (entry filled).
+        Cancels all open orders before submitting market close to prevent double-close.
+        Cleans up _position_info after close submission.
+        """
         now = current_time_ns
         
         for instrument_id, pos_info in list(self._position_info.items()):
-            if not self._active_positions.get(instrument_id, False):
+            # Only check positions where entry has filled and child orders submitted
+            if not pos_info.get("child_orders_submitted", False):
                 continue
             
             entry_time_ns = pos_info.get("entry_time_ns", 0)
@@ -463,7 +473,10 @@ class MftSwingScalpStrategy(Strategy):
             elapsed_ns = now - entry_time_ns
             
             if elapsed_ns >= expiry_ns:
-                # Position has expired - submit market close order
+                # Position has expired - cancel all open orders first to prevent double-close
+                self.cancel_all_orders(instrument_id)
+                
+                # Submit market close order
                 signal_type = pos_info.get("signal_type", "Unknown")
                 side = pos_info.get("side")
                 quantity_str = str(pos_info.get("quantity", "0"))
@@ -474,15 +487,20 @@ class MftSwingScalpStrategy(Strategy):
                 try:
                     quantity = Quantity.from_str(quantity_str)
                     
+                    # Use IOC for market close order
                     close_order = self.order_factory.market(
                         instrument_id=instrument_id,
                         order_side=close_side,
                         quantity=quantity,
-                        time_in_force=TimeInForce.GTC,
+                        time_in_force=TimeInForce.IOC,
                         reduce_only=True,
                     )
                     
                     self.submit_order(close_order)
+                    
+                    # Clean up position info immediately to prevent stale data
+                    # on_position_closed will handle _active_positions reset when fill arrives
+                    del self._position_info[instrument_id]
                     
                     self.log.warning(
                         f"Time expiry triggered for {instrument_id}: "
@@ -492,11 +510,13 @@ class MftSwingScalpStrategy(Strategy):
                 except Exception as e:
                     self.log.error(f"Failed to submit time expiry close order: {e}")
 
-    def _update_and_store(self, bar: Bar, storage: list[Bar], timeframe: str) -> None:
-        """Store bar and update Rust engine."""
+    def _update_and_store(self, bar: Bar, storage: deque[Bar], timeframe: str) -> None:
+        """Store bar and update Rust engine.
+        
+        Note: storage is now a deque with maxlen=200, so no manual pop needed.
+        """
         storage.append(bar)
-        if len(storage) > 200:  # Keep last 200 bars
-            storage.pop(0)
+        # No need to pop - deque with maxlen handles this automatically
         
         if self.router:
             try:
@@ -518,6 +538,10 @@ class MftSwingScalpStrategy(Strategy):
         
         # Reset position flag
         self._active_positions[position.instrument_id] = False
+        
+        # Clean up position info
+        if position.instrument_id in self._position_info:
+            del self._position_info[position.instrument_id]
 
     def on_halted(self, instrument_id: InstrumentId) -> None:
         """Handle trading halt."""

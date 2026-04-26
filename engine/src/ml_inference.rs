@@ -81,7 +81,10 @@ impl MlInferenceEngine {
         let raw_probability = *pred_value as f64;
         
         // Apply Bayesian confidence shrinkage toward prior (0.5)
-        let shrunk_confidence = 0.5 * (1.0 - self.confidence_shrinkage) + raw_probability * (1.0 + self.confidence_shrinkage);
+        // Correct formula: shrunk = prior * shrinkage + raw * (1 - shrinkage)
+        let prior = 0.5;
+        let s = self.confidence_shrinkage.clamp(0.0, 1.0);
+        let shrunk_confidence = prior * s + raw_probability * (1.0 - s);
         let shrunk_confidence = shrunk_confidence.clamp(0.0, 1.0);
 
         Ok((raw_probability, shrunk_confidence))
