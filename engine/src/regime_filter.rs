@@ -274,7 +274,11 @@ mod tests {
             closes.push_back(98.0 + i as f64 * 2.0);
         }
 
-        let adx = compute_adx_wilders(&highs, &lows, &closes, &mut 0.0, &mut 0.0, &mut 0.0, &mut 0.0);
+        let mut plus_di_avg = 0.0;
+        let mut minus_di_avg = 0.0;
+        let mut tr_avg = 0.0;
+        let mut adx_smoothed = 0.0;
+        let adx = compute_adx_wilders(&highs, &lows, &closes, &mut plus_di_avg, &mut minus_di_avg, &mut tr_avg, &mut adx_smoothed);
         assert!(adx > 0.0);
     }
 }

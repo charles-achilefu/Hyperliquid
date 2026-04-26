@@ -7,7 +7,7 @@ use crate::types::CircuitBreakerStatus;
 
 #[pyclass]
 pub struct CircuitBreakerManager {
-    #[pyo3(get)]
+    #[pyo3(get, set)]
     pub max_loss_streak: u32,
     #[pyo3(get, set)]
     pub max_daily_drawdown: f64,

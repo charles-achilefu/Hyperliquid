@@ -156,6 +156,12 @@ class MftSwingScalpStrategy(Strategy):
         if self.router and len(self._btc_bars) > 24 and len(self._eth_bars) > 24:
             try:
                 self.router.update_correlation(self._btc_bars[-1], self._eth_bars[-1])
+                
+                # Check correlation break circuit breaker (Issue 13 fix)
+                if self.circuit_breaker:
+                    old_corr = self.router.corr_detector.prev_correlation if hasattr(self.router, 'corr_detector') else 0.0
+                    new_corr = self.router.corr_detector.current_correlation if hasattr(self.router, 'corr_detector') else 0.0
+                    self.circuit_breaker.check_correlation_break(old_corr, new_corr)
             except Exception as e:
                 self.log.error(f"Correlation update failed: {e}")
 
@@ -481,23 +487,6 @@ class MftSwingScalpStrategy(Strategy):
                 self.router.update(bar, timeframe)
             except Exception as e:
                 self.log.error(f"Engine update failed for {timeframe}: {e}")
-
-    def on_start(self) -> None:
-        """Initialize subscriptions when strategy starts."""
-        self.log.info(f"Starting MFT Swing-Scalp Strategy")
-        self.log.info(f"Rust Engine Available: {RUST_ENGINE_AVAILABLE}")
-        
-        if RUST_ENGINE_AVAILABLE:
-            self.log.info(f"Status: {self.router.get_status()}")
-            # Set starting balance for circuit breaker drawdown calculations
-            self.circuit_breaker.set_starting_balance(self.account_balance)
-
-        # Subscribe to all required bar types
-        for bar_type in self.bar_types_5m + self.bar_types_15m + self.bar_types_1h:
-            self.subscribe_bars(bar_type)
-        
-        self.subscribe_bars(self.btc_bar_type)
-        self.subscribe_bars(self.eth_bar_type)
 
     def on_position_closed(self, position) -> None:
         """Called when position is closed."""
