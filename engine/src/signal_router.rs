@@ -20,7 +20,7 @@ pub struct SignalRouter {
     ml_engine: MlInferenceEngine,
     heuristic: HeuristicPredictor,
     position_sizer: Option<PositionSizer>,
-    #[pyo3(get)]
+    #[pyo3(get, set)]
     pub min_confluence: f64,
 }
 
@@ -84,6 +84,9 @@ impl SignalRouter {
         // Get correlation
         let corr = self.corr_detector.current_correlation;
         
+        // Get trend direction from EMA crossover (1.0 = uptrend, -1.0 = downtrend, 0.0 = neutral)
+        let trend_direction = self.regime_filter.get_trend_direction();
+        
         // ML prediction (or fallback to heuristic)
         let ml_confidence = if self.ml_engine.model_loaded {
             let features = vec![bbw_zscore, adx, chop, corr, 1.0, 0.0, 0.0]; // Simplified
@@ -117,15 +120,32 @@ impl SignalRouter {
             return Ok(None);
         }
 
-        // Determine signal type based on BBW and regime
-        let signal_type = if bbw_zscore > 0.5 && regime.contains("trending") {
-            SignalType::SwingLong
-        } else if bbw_zscore < -0.5 && regime.contains("trending") {
-            SignalType::SwingShort
-        } else if bbw_zscore > 1.0 && regime == "ranging" {
-            SignalType::ScalpShort // Mean reversion
-        } else if bbw_zscore < -1.0 && regime == "ranging" {
-            SignalType::ScalpLong // Mean reversion
+        // Determine signal type based on BOTH BBW/regime AND price direction
+        // BBW Z-score gates volatility regime, trend direction determines LONG vs SHORT
+        let signal_type = if regime.contains("trending") && bbw_zscore.abs() > 0.5 {
+            // Trend-following signals: use actual price direction
+            if trend_direction > 0.0 {
+                SignalType::SwingLong  // Uptrend confirmed by EMA
+            } else if trend_direction < 0.0 {
+                SignalType::SwingShort  // Downtrend confirmed by EMA
+            } else {
+                return Ok(None);  // No clear trend direction
+            }
+        } else if regime == "ranging" && bbw_zscore.abs() > 1.0 {
+            // Mean-reversion scalps in ranging market
+            // High BBW = extreme volatility, fade the move
+            if trend_direction > 0.0 {
+                SignalType::ScalpShort  // Fade the up move
+            } else if trend_direction < 0.0 {
+                SignalType::ScalpLong  // Fade the down move
+            } else {
+                // Neutral: use BBW sign as weak directional hint
+                if bbw_zscore > 0.0 {
+                    SignalType::ScalpShort
+                } else {
+                    SignalType::ScalpLong
+                }
+            }
         } else {
             return Ok(None); // No clear signal
         };
@@ -137,12 +157,20 @@ impl SignalRouter {
             &signal_type,
         );
 
-        // Calculate position size
+        // Calculate position size using PositionSizer if available
         let position_size_pct = if let Some(ref sizer) = self.position_sizer {
-            // Would need full instrument object in production
-            0.02 // Default 2% risk
+            // Use the sizer's calculation with simplified parameters
+            // In production, pass full Instrument object for precise calculations
+            let stop_distance = (current_price - stop_loss).abs() / current_price;
+            if stop_distance > 0.0 {
+                // Simplified Kelly-ATR sizing: risk = balance * pct / stop_distance
+                // Using heuristic win_rate=0.50, win_loss_ratio=1.5 until ML model trained
+                sizer.calculate_size(stop_distance, 0.50, 1.5, volume_24h).clamp(0.005, 0.05)
+            } else {
+                0.02  // Fallback to 2% if stop distance is zero
+            }
         } else {
-            0.01 // Conservative default
+            0.01  // Conservative default when no sizer configured
         };
 
         let timestamp_ns = std::time::SystemTime::now()

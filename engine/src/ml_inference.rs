@@ -90,7 +90,7 @@ impl MlInferenceEngine {
     /// Batch prediction for multiple samples
     fn predict_batch(&self, features_batch: Vec<Vec<f64>>) -> PyResult<Vec<(f64, f64)>> {
         if !self.model_loaded {
-            return Err(pyro3::exceptions::PyRuntimeError::new_err(
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
                 "Model not loaded. Call load_model() first."
             ));
         }

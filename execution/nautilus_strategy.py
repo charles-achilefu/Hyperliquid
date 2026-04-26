@@ -221,12 +221,13 @@ class MftSwingScalpStrategy(Strategy):
             self.log.error(f"Signal generation failed: {e}")
 
     def _calculate_atr(self, instrument_id: InstrumentId) -> float:
-        """Calculate ATR from stored bars (simplified)."""
-        bars_1h = self._bars_1h.get(list(self._bars_1h.keys())[0], [])
+        """Calculate ATR from stored bars for the specific instrument."""
+        # Get bars for the specific instrument
+        bars_1h = self._bars_1h.get(instrument_id, [])
         if len(bars_1h) < 15:
             return 0.0
 
-        # Simple ATR approximation
+        # Simple ATR approximation using True Range
         tr_sum = 0.0
         for i in range(1, min(15, len(bars_1h))):
             high = float(bars_1h[i].high)
@@ -238,9 +239,20 @@ class MftSwingScalpStrategy(Strategy):
         return tr_sum / 14.0
 
     def _get_volume_24h(self, instrument_id: InstrumentId) -> float:
-        """Get 24h volume (placeholder - would use real data)."""
-        # In production, fetch from exchange API or cache
-        return 50_000_000.0  # Default $50M
+        """Get 24h volume from bar data (rolling sum of recent bars)."""
+        # Use 1H bars to approximate 24h volume (last 24 bars)
+        bars_1h = self._bars_1h.get(instrument_id, [])
+        if len(bars_1h) < 24:
+            # Not enough data, use default
+            return 50_000_000.0
+        
+        # Sum volume from last 24 1H bars
+        volume_sum = 0.0
+        for bar in bars_1h[-24:]:
+            # Nautilus Bar volume is in base currency, convert to quote currency approx
+            volume_sum += float(bar.volume) * float(bar.close)
+        
+        return volume_sum if volume_sum > 0 else 50_000_000.0
 
     def _execute_signal(self, signal, instrument) -> None:
         """Execute order based on signal."""
