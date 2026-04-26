@@ -1,0 +1,45 @@
+```
+# Dependencies
+target/
+
+# Compiled files
+**/*.rs.bk
+**/*.pyc
+__pycache__/
+
+# Logs
+*.log
+
+# Environment
+.env
+.env.local
+*.env.*
+
+# Coverage reports
+coverage/
+htmlcov/
+.coverage
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+dist/
+build/
+*.so
+*.dll
+*.exe
+*.out
+
+# Cache directories
+.mypy_cache/
+.pytest_cache/
+.gradle/
+```
