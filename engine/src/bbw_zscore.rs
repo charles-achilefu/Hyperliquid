@@ -106,7 +106,8 @@ fn compute_bbw(prices: &VecDeque<f64>) -> f64 {
     }
 
     let mean: f64 = prices.iter().sum::<f64>() / prices.len() as f64;
-    let variance: f64 = prices.iter().map(|p| (p - mean).powi(2)).sum::<f64>() / prices.len() as f64;
+    // Use sample standard deviation (N-1) for financial convention
+    let variance: f64 = prices.iter().map(|p| (p - mean).powi(2)).sum::<f64>() / (prices.len() - 1) as f64;
     let std_dev = variance.sqrt();
 
     // BBW = (Upper Band - Lower Band) / Middle Band
@@ -124,7 +125,13 @@ fn compute_zscore(values: &VecDeque<f64>) -> f64 {
     }
 
     let mean: f64 = values.iter().sum::<f64>() / values.len() as f64;
-    let variance: f64 = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / values.len() as f64;
+    // Use sample standard deviation (N-1) for consistency
+    let n = values.len();
+    let variance: f64 = if n > 1 {
+        values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64
+    } else {
+        0.0
+    };
     let std_dev = variance.sqrt();
 
     if std_dev == 0.0 {

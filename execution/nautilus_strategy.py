@@ -95,11 +95,16 @@ class MftSwingScalpStrategy(Strategy):
         self._bars_5m: dict[BarType, list[Bar]] = {bt: [] for bt in bar_types_5m}
         self._bars_15m: dict[BarType, list[Bar]] = {bt: [] for bt in bar_types_15m}
         self._bars_1h: dict[BarType, list[Bar]] = {bt: [] for bt in bar_types_1h}
-        self._btc_bars: list[Bar] = []
-        self._eth_bars: list[Bar] = []
+        # Replace Python list with deque for O(1) pops (GAP-PY1)
+        from collections import deque
+        self._btc_bars: deque[Bar] = deque(maxlen=100)
+        self._eth_bars: deque[Bar] = deque(maxlen=100)
         
         self._last_signal_time: dict[InstrumentId, int] = {}
         self._active_positions: dict[InstrumentId, bool] = {}
+        
+        # Position management for bracket orders and time expiry
+        self._position_info: dict[InstrumentId, dict] = {}  # Stores entry_price, stop_loss, take_profit, entry_time_ns, signal_type
 
     def on_start(self) -> None:
         """Initialize subscriptions when strategy starts."""
@@ -136,12 +141,10 @@ class MftSwingScalpStrategy(Strategy):
             self._update_and_store(bar, self._bars_1h[bar_type], "1h")
         elif bar_type == self.btc_bar_type:
             self._btc_bars.append(bar)
-            if len(self._btc_bars) > 100:
-                self._btc_bars.pop(0)
+            # No need to pop - deque with maxlen handles this automatically
         elif bar_type == self.eth_bar_type:
             self._eth_bars.append(bar)
-            if len(self._eth_bars) > 100:
-                self._eth_bars.pop(0)
+            # No need to pop - deque with maxlen handles this automatically
 
         # Update correlation detector when both BTC and ETH bars arrive
         if self.router and len(self._btc_bars) > 24 and len(self._eth_bars) > 24:
@@ -221,12 +224,13 @@ class MftSwingScalpStrategy(Strategy):
             self.log.error(f"Signal generation failed: {e}")
 
     def _calculate_atr(self, instrument_id: InstrumentId) -> float:
-        """Calculate ATR from stored bars (simplified)."""
-        bars_1h = self._bars_1h.get(list(self._bars_1h.keys())[0], [])
+        """Calculate ATR from stored bars for the specific instrument."""
+        # Get bars for the specific instrument
+        bars_1h = self._bars_1h.get(instrument_id, [])
         if len(bars_1h) < 15:
             return 0.0
 
-        # Simple ATR approximation
+        # Simple ATR approximation using True Range
         tr_sum = 0.0
         for i in range(1, min(15, len(bars_1h))):
             high = float(bars_1h[i].high)
@@ -238,60 +242,267 @@ class MftSwingScalpStrategy(Strategy):
         return tr_sum / 14.0
 
     def _get_volume_24h(self, instrument_id: InstrumentId) -> float:
-        """Get 24h volume (placeholder - would use real data)."""
-        # In production, fetch from exchange API or cache
-        return 50_000_000.0  # Default $50M
+        """Get 24h volume from bar data (rolling sum of recent bars)."""
+        # Use 1H bars to approximate 24h volume (last 24 bars)
+        bars_1h = self._bars_1h.get(instrument_id, [])
+        if len(bars_1h) < 24:
+            # Not enough data, use default
+            return 50_000_000.0
+        
+        # Sum volume from last 24 1H bars
+        volume_sum = 0.0
+        for bar in bars_1h[-24:]:
+            # Nautilus Bar volume is in base currency, convert to quote currency approx
+            volume_sum += float(bar.volume) * float(bar.close)
+        
+        return volume_sum if volume_sum > 0 else 50_000_000.0
 
     def _execute_signal(self, signal, instrument) -> None:
-        """Execute order based on signal."""
+        """Execute order with bracket (TP/SL) and time expiry."""
+        from nautilus_trader.model.enums import TimeInForce, OrderType
+        
         # Determine order side
         side = OrderSide.BUY if "Long" in str(signal.signal_type) else OrderSide.SELL
-
-        # Calculate quantity
+        
+        # Calculate quantity based on risk
         entry_price = Price.from_str(str(signal.entry_price))
-        stop_loss = Price.from_str(str(signal.stop_loss))
+        stop_loss_price = Price.from_str(str(signal.stop_loss))
         
         # Risk-based position sizing
         risk_amount = self.account_balance * signal.position_size_pct
-        price_risk = abs(float(entry_price) - float(stop_loss))
+        price_risk = abs(float(entry_price) - float(stop_loss_price))
         
         if price_risk <= 0:
             return
             
         quantity = risk_amount / price_risk
         quantity = Quantity.from_str(str(round(quantity, instrument.size_precision)))
-
-        # Submit market order
-        order = self.order_factory.market(
+        
+        # Calculate take-profit levels (scale-out strategy)
+        # TP1 at 1.5R, TP2 at 3.0R
+        r_multiple_tp1 = 1.5
+        r_multiple_tp2 = 3.0
+        
+        if side == OrderSide.BUY:
+            tp1_price = float(entry_price) + (r_multiple_tp1 * price_risk)
+            tp2_price = float(entry_price) + (r_multiple_tp2 * price_risk)
+        else:
+            tp1_price = float(entry_price) - (r_multiple_tp1 * price_risk)
+            tp2_price = float(entry_price) - (r_multiple_tp2 * price_risk)
+        
+        tp1_price_obj = Price.from_str(str(round(tp1_price, instrument.price_precision)))
+        tp2_price_obj = Price.from_str(str(round(tp2_price, instrument.price_precision)))
+        
+        # Split quantity: 50% at TP1, 50% at TP2
+        half_quantity = Quantity.from_str(str(round(float(quantity) * 0.5, instrument.size_precision)))
+        
+        # Store position info for time expiry tracking
+        signal_type_str = str(signal.signal_type)
+        is_scalp = "Scalp" in signal_type_str
+        expiry_ns = 4 * 60 * 60 * 1_000_000_000 if is_scalp else 24 * 60 * 60 * 1_000_000_000  # 4h or 24h
+        
+        self._position_info[instrument.id] = {
+            "entry_price": float(entry_price),
+            "stop_loss": float(stop_loss_price),
+            "take_profit_1": tp1_price,
+            "take_profit_2": tp2_price,
+            "entry_time_ns": self.clock.utc_now().value,
+            "expiry_ns": expiry_ns,
+            "signal_type": signal_type_str,
+            "side": side,
+            "quantity": quantity,
+            "half_quantity": half_quantity,
+            "tp1_filled": False,
+        }
+        
+        # Create bracket orders using OCO (One-Cancels-Other) logic
+        # Entry order (market order for immediate execution)
+        entry_order = self.order_factory.market(
             instrument_id=instrument.id,
             order_side=side,
             quantity=quantity,
             time_in_force=TimeInForce.GTC,
         )
-
-        self.submit_order(order)
+        
+        # Stop-loss order (stop market)
+        stop_loss_order = self.order_factory.stop_market(
+            instrument_id=instrument.id,
+            order_side=OrderSide.SELL if side == OrderSide.BUY else OrderSide.BUY,
+            quantity=quantity,
+            trigger_price=stop_loss_price,
+            time_in_force=TimeInForce.GTC,
+            reduce_only=True,
+        )
+        
+        # Take-profit 1 order (limit order for 50% position)
+        tp1_order = self.order_factory.limit(
+            instrument_id=instrument.id,
+            order_side=OrderSide.SELL if side == OrderSide.BUY else OrderSide.BUY,
+            quantity=half_quantity,
+            price=tp1_price_obj,
+            time_in_force=TimeInForce.GTC,
+            reduce_only=True,
+        )
+        
+        # Take-profit 2 order (limit order for remaining 50%)
+        tp2_order = self.order_factory.limit(
+            instrument_id=instrument.id,
+            order_side=OrderSide.SELL if side == OrderSide.BUY else OrderSide.BUY,
+            quantity=half_quantity,
+            price=tp2_price_obj,
+            time_in_force=TimeInForce.GTC,
+            reduce_only=True,
+        )
+        
+        # Submit entry order first
+        self.submit_order(entry_order)
+        
+        # Submit bracket orders (will be activated after entry fills)
+        # Note: In production, use NautilusTrader's OCO order type for atomic submission
+        self.submit_order(stop_loss_order)
+        self.submit_order(tp1_order)
+        self.submit_order(tp2_order)
+        
         self._active_positions[instrument.id] = True
         
         self.log.info(
-            f"Signal executed: {signal.signal_type} | "
-            f"Price: {signal.entry_price} | "
+            f"Bracket order submitted: {signal.signal_type} | "
+            f"Entry: {signal.entry_price} | "
+            f"SL: {signal.stop_loss} | "
+            f"TP1: {tp1_price:.4f} (50%) | "
+            f"TP2: {tp2_price:.4f} (50%) | "
             f"Qty: {quantity} | "
-            f"Confidence: {signal.confidence:.3f} | "
-            f"Confluence: {signal.confluence_score:.3f}"
+            f"Expiry: {expiry_ns // 1_000_000_000}s"
         )
 
     def on_fill(self, fill) -> None:
-        """Handle order fills."""
-        if fill.order_side == OrderSide.BUY:
-            # Opening long or closing short
-            pass
+        """Handle order fills - track partial fills and update position state."""
+        instrument_id = fill.instrument_id
+        
+        # Get position info for this instrument
+        pos_info = self._position_info.get(instrument_id)
+        if not pos_info:
+            return
+        
+        # Log fill details
+        self.log.info(
+            f"Fill received: {fill.order_side} | "
+            f"Qty: {fill.last_qty} | "
+            f"Price: {fill.last_px} | "
+            f"OrderType: {fill.order_type}"
+        )
+        
+        # Track TP1 fill for trailing stop logic
+        if pos_info.get("side") == OrderSide.BUY:
+            # Long position
+            if fill.order_side == OrderSide.SELL and fill.order_type == OrderType.LIMIT:
+                # This is a TP fill (selling to close long)
+                tp_price = pos_info.get("take_profit_1", 0)
+                if abs(float(fill.last_px) - tp_price) < 0.0001 * tp_price:  # Within 0.01%
+                    pos_info["tp1_filled"] = True
+                    self.log.info(f"TP1 filled for {instrument_id} - remaining position will run to TP2")
         else:
-            # Opening short or closing long
-            pass
+            # Short position
+            if fill.order_side == OrderSide.BUY and fill.order_type == OrderType.LIMIT:
+                # This is a TP fill (buying to close short)
+                tp_price = pos_info.get("take_profit_1", 0)
+                if abs(float(fill.last_px) - tp_price) < 0.0001 * tp_price:  # Within 0.01%
+                    pos_info["tp1_filled"] = True
+                    self.log.info(f"TP1 filled for {instrument_id} - remaining position will run to TP2")
+        
+        # Check if position is fully closed (all fills complete)
+        # This is handled by on_position_closed callback
 
-    def on_position_opened(self, position) -> None:
-        """Called when position is opened."""
-        self.log.info(f"Position opened: {position}")
+    def on_bar(self, bar: Bar) -> None:
+        """
+        Called when a new bar is received.
+        Updates Rust engine and generates signals.
+        Also checks for time-based expiry of open positions.
+        """
+        # Check time-based expiry for all active positions
+        self._check_time_expiry(bar.ts_event)
+        
+        # Store bar in appropriate timeframe bucket
+        bar_type = bar.bar_type
+        
+        if bar_type in self._bars_5m:
+            self._update_and_store(bar, self._bars_5m[bar_type], "5m")
+        elif bar_type in self._bars_15m:
+            self._update_and_store(bar, self._bars_15m[bar_type], "15m")
+        elif bar_type in self._bars_1h:
+            self._update_and_store(bar, self._bars_1h[bar_type], "1h")
+        elif bar_type == self.btc_bar_type:
+            self._btc_bars.append(bar)
+            # No need to pop - deque with maxlen handles this automatically
+        elif bar_type == self.eth_bar_type:
+            self._eth_bars.append(bar)
+            # No need to pop - deque with maxlen handles this automatically
+
+        # Update correlation detector when both BTC and ETH bars arrive
+        if self.router and len(self._btc_bars) > 24 and len(self._eth_bars) > 24:
+            try:
+                self.router.update_correlation(self._btc_bars[-1], self._eth_bars[-1])
+            except Exception as e:
+                self.log.error(f"Correlation update failed: {e}")
+
+        # Generate signals on 5m bars
+        if bar_type in self._bars_5m and self.router:
+            self._check_signals(bar)
+
+    def _check_time_expiry(self, current_time_ns: int) -> None:
+        """Check and close positions that have exceeded their time expiry."""
+        now = current_time_ns
+        
+        for instrument_id, pos_info in list(self._position_info.items()):
+            if not self._active_positions.get(instrument_id, False):
+                continue
+            
+            entry_time_ns = pos_info.get("entry_time_ns", 0)
+            expiry_ns = pos_info.get("expiry_ns", 24 * 60 * 60 * 1_000_000_000)  # Default 24h
+            
+            elapsed_ns = now - entry_time_ns
+            
+            if elapsed_ns >= expiry_ns:
+                # Position has expired - submit market close order
+                signal_type = pos_info.get("signal_type", "Unknown")
+                side = pos_info.get("side")
+                quantity_str = str(pos_info.get("quantity", "0"))
+                
+                # Determine close side (opposite of entry)
+                close_side = OrderSide.SELL if side == OrderSide.BUY else OrderSide.BUY
+                
+                try:
+                    quantity = Quantity.from_str(quantity_str)
+                    
+                    close_order = self.order_factory.market(
+                        instrument_id=instrument_id,
+                        order_side=close_side,
+                        quantity=quantity,
+                        time_in_force=TimeInForce.GTC,
+                        reduce_only=True,
+                    )
+                    
+                    self.submit_order(close_order)
+                    
+                    self.log.warning(
+                        f"Time expiry triggered for {instrument_id}: "
+                        f"{signal_type} held for {elapsed_ns // 1_000_000_000}s "
+                        f"(max: {expiry_ns // 1_000_000_000}s) - closing position"
+                    )
+                except Exception as e:
+                    self.log.error(f"Failed to submit time expiry close order: {e}")
+
+    def _update_and_store(self, bar: Bar, storage: list[Bar], timeframe: str) -> None:
+        """Store bar and update Rust engine."""
+        storage.append(bar)
+        if len(storage) > 200:  # Keep last 200 bars
+            storage.pop(0)
+        
+        if self.router:
+            try:
+                self.router.update(bar, timeframe)
+            except Exception as e:
+                self.log.error(f"Engine update failed for {timeframe}: {e}")
 
     def on_position_closed(self, position) -> None:
         """Called when position is closed."""

@@ -22,6 +22,19 @@ pub enum SignalType {
     ScalpShort,
 }
 
+#[pymethods]
+impl SignalType {
+    /// Check if signal is for swing trading
+    fn is_swing(&self) -> bool {
+        matches!(self, SignalType::SwingLong | SignalType::SwingShort)
+    }
+
+    /// Check if signal is for scalp trading
+    fn is_scalp(&self) -> bool {
+        matches!(self, SignalType::ScalpLong | SignalType::ScalpShort)
+    }
+}
+
 /// Correlation regime for baseline routing
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[pyclass]

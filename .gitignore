@@ -1,45 +1,50 @@
 ```
-# Dependencies
-target/
-
-# Compiled files
-**/*.rs.bk
-**/*.pyc
-__pycache__/
-
-# Logs
+# Logs and temp files
 *.log
 
 # Environment
 .env
 .env.local
-*.env.*
+.env.*
 
-# Coverage reports
-coverage/
-htmlcov/
-.coverage
+# Dependencies
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
 
-# IDE files
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# Editors
 .vscode/
 .idea/
 *.swp
 *.swo
+*.tmp
 
-# OS files
+# System
 .DS_Store
 Thumbs.db
 
-# Build artifacts
-dist/
-build/
-*.so
-*.dll
-*.exe
-*.out
+# Coverage
+.coverage
+coverage/
+htmlcov/
 
-# Cache directories
-.mypy_cache/
+# Python specific
+.Python
+*.so
+*.dylib
+*.dll
+
+# Rust specific (from circuit_breakers.rs changes)
+target/
+Cargo.lock
+
+# Tests
 .pytest_cache/
-.gradle/
+.mypy_cache/
 ```

@@ -111,11 +111,14 @@ impl CircuitBreakerManager {
     }
 
     /// Check if any circuit breaker is active
-    fn is_active(&self) -> bool {
+    fn is_active(&mut self) -> bool {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
+
+        // Evict expired breaks to prevent unbounded memory growth (GAP-CB)
+        self.active_breaks.retain(|b| now - b.triggered_at < b.cooldown_ms);
 
         for brk in &self.active_breaks {
             let elapsed = now - brk.triggered_at;
@@ -128,11 +131,14 @@ impl CircuitBreakerManager {
     }
 
     /// Get status of all circuit breakers
-    fn get_status(&self) -> Vec<CircuitBreakerStatus> {
+    fn get_status(&mut self) -> Vec<CircuitBreakerStatus> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
+
+        // Evict expired breaks to prevent unbounded memory growth (GAP-CB)
+        self.active_breaks.retain(|b| now - b.triggered_at < b.cooldown_ms);
 
         self.active_breaks.iter().map(|brk| {
             let elapsed = now - brk.triggered_at;
