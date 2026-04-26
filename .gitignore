@@ -1,1 +1,45 @@
-Nothing needs to be added to .gitignore since only a markdown file (GAP_ANALYSIS.md) was added, which is a source document that should be tracked in version control. No build artifacts, dependencies, or temporary files were included in the changes.
+```
+# Dependencies
+target/
+
+# Compiled files
+**/*.rs.bk
+**/*.pyc
+__pycache__/
+
+# Logs
+*.log
+
+# Environment
+.env
+.env.local
+*.env.*
+
+# Coverage reports
+coverage/
+htmlcov/
+.coverage
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+dist/
+build/
+*.so
+*.dll
+*.exe
+*.out
+
+# Cache directories
+.mypy_cache/
+.pytest_cache/
+.gradle/
+```

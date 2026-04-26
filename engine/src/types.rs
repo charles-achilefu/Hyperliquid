@@ -1,144 +1,238 @@
-//! Core type definitions for the MFT Swing-Scalp Engine
+//! Core type definitions using NautilusTrader native types
 
+use nautilus_models::{
+    bar::Bar,
+    instrument::Instrument,
+    enums::{OrderSide, OrderType as NautilusOrderType},
+    price::Price,
+    quantity::Quantity,
+    currency::Currency,
+};
+use nautilus_core::time::UnixNanos;
+use pyo3::prelude::*;
 use serde::{Deserialize, Serialize};
 
-/// OHLCV bar data
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OHLCV {
-    pub open: f64,
-    pub high: f64,
-    pub low: f64,
-    pub close: f64,
-    pub volume: f64,
-}
-
-/// Correlation regime classification
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CorrelationRegime {
-    StrongCoupled,
-    WeakCoupled,
-    Decoupling,
-    Idiosyncratic,
-    Transitioning,
-}
-
-impl Default for CorrelationRegime {
-    fn default() -> Self {
-        CorrelationRegime::Transitioning
-    }
-}
-
-/// Signal type enumeration
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Signal types supported by the engine
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[pyclass]
 pub enum SignalType {
-    Flat,
-    Long,
-    Short,
+    SwingLong,
+    SwingShort,
+    ScalpLong,
+    ScalpShort,
 }
 
-impl Default for SignalType {
-    fn default() -> Self {
-        SignalType::Flat
+/// Correlation regime for baseline routing
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[pyclass]
+pub enum CorrelationRegime {
+    HighPositive,   // BTC-ETH corr > 0.8
+    LowPositive,    // 0.5 < corr <= 0.8
+    Neutral,        // -0.5 <= corr <= 0.5
+    Negative,       // corr < -0.5
+}
+
+/// Market regime classification
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[pyclass]
+pub enum MarketRegime {
+    TrendingStrong,  // ADX > 30
+    TrendingWeak,    // 20 < ADX <= 30
+    Ranging,         // CHOP > 61.8
+    Transitioning,   // Mixed signals
+}
+
+/// Confluence score components
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[pyclass]
+pub struct ConfluenceScore {
+    pub bbw_score: f64,      // BBW Z-score contribution
+    pub regime_score: f64,   // Regime filter contribution
+    pub ml_score: f64,       // ML inference contribution
+    pub corr_score: f64,     // Correlation regime contribution
+    pub total: f64,          // Weighted sum
+}
+
+#[pymethods]
+impl ConfluenceScore {
+    #[new]
+    fn new(bbw: f64, regime: f64, ml: f64, corr: f64) -> Self {
+        let total = bbw * 0.3 + regime * 0.25 + ml * 0.3 + corr * 0.15;
+        Self {
+            bbw_score: bbw,
+            regime_score: regime,
+            ml_score: ml,
+            corr_score: corr,
+            total,
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ConfluenceScore(total={:.3}, bbw={:.3}, regime={:.3}, ml={:.3}, corr={:.3})",
+            self.total, self.bbw_score, self.regime_score, self.ml_score, self.corr_score
+        )
     }
 }
 
-/// Signal output from the engine
+/// Signal output with Nautilus-compatible order parameters
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[pyclass]
 pub struct SignalOutput {
-    pub signal: SignalType,
-    pub confidence: f32,          // 0.0-1.0
-    pub position_size_pct: f32,   // risk % of equity
+    #[pyo3(get)]
+    pub signal_type: SignalType,
+    #[pyo3(get)]
+    pub instrument_id: String,
+    #[pyo3(get)]
+    pub timestamp_ns: u64,
+    #[pyo3(get)]
+    pub confluence_score: f64,
+    #[pyo3(get)]
+    pub confidence: f64,
+    #[pyo3(get)]
+    pub entry_price: f64,
+    #[pyo3(get)]
     pub stop_loss: f64,
+    #[pyo3(get)]
     pub take_profit_1: f64,
+    #[pyo3(get)]
     pub take_profit_2: f64,
-    pub reason: String,
+    #[pyo3(get)]
+    pub position_size_pct: f64,
+    #[pyo3(get)]
+    pub time_in_force: String,
+    #[pyo3(get)]
+    pub expiry_ns: Option<u64>,
 }
 
-impl Default for SignalOutput {
-    fn default() -> Self {
-        SignalOutput {
-            signal: SignalType::Flat,
-            confidence: 0.0,
-            position_size_pct: 0.0,
-            stop_loss: 0.0,
-            take_profit_1: 0.0,
-            take_profit_2: 0.0,
-            reason: String::new(),
+#[pymethods]
+impl SignalOutput {
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        signal_type: SignalType,
+        instrument_id: String,
+        timestamp_ns: u64,
+        confluence_score: f64,
+        confidence: f64,
+        entry_price: f64,
+        stop_loss: f64,
+        take_profit_1: f64,
+        take_profit_2: f64,
+        position_size_pct: f64,
+        time_in_force: String,
+        expiry_ns: Option<u64>,
+    ) -> Self {
+        Self {
+            signal_type,
+            instrument_id,
+            timestamp_ns,
+            confluence_score,
+            confidence,
+            entry_price,
+            stop_loss,
+            take_profit_1,
+            take_profit_2,
+            position_size_pct,
+            time_in_force,
+            expiry_ns,
         }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SignalOutput(type={:?}, instrument={}, score={:.3}, conf={:.3}, entry={})",
+            self.signal_type, self.instrument_id, self.confluence_score, self.confidence, self.entry_price
+        )
+    }
+
+    /// Convert to Nautilus OrderSide
+    fn order_side(&self) -> &str {
+        match self.signal_type {
+            SignalType::SwingLong | SignalType::ScalpLong => "BUY",
+            SignalType::SwingShort | SignalType::ScalpShort => "SELL",
+        }
+    }
+
+    /// Check if signal is for swing trading
+    fn is_swing(&self) -> bool {
+        matches!(self.signal_type, SignalType::SwingLong | SignalType::SwingShort)
+    }
+
+    /// Check if signal is for scalp trading
+    fn is_scalp(&self) -> bool {
+        matches!(self.signal_type, SignalType::ScalpLong | SignalType::ScalpShort)
     }
 }
 
-/// Signal input to the engine
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Input features for signal generation (derived from Nautilus Bars)
+#[derive(Debug, Clone)]
 pub struct SignalInput {
-    pub timestamp: i64,
-    pub ohlcv: OHLCV,
-    pub cvd: f64,
-    pub cvd_delta: f32,
-    pub funding_rate: f32,
-    pub bbw_z_5m: f32,
-    pub bbw_z_15m: f32,
-    pub adx_14: f32,
-    pub choppiness_14: f32,
-    pub btc_correlation: f32,
-    pub regime: CorrelationRegime,
+    pub bars_5m: Vec<Bar>,
+    pub bars_15m: Vec<Bar>,
+    pub bars_1h: Vec<Bar>,
+    pub btc_bars_1h: Vec<Bar>,   // For correlation
+    pub eth_bars_1h: Vec<Bar>,   // For correlation
+    pub account_balance: f64,
+    pub current_position: Option<f64>, // Current position size (signed)
 }
 
-/// Asset profile for order routing
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AssetProfile {
-    pub symbol: String,
-    pub avg_atr_15m_pct: f64,
-    pub avg_spread_bps: f64,
-    pub liquidity_score: f32,
-}
-
-/// Circuit breaker reason
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum BreakReason {
-    LossStreak,
-    MaxDrawdown,
-    CorrelationBreak,
-    LiquidityDrop,
-    FundingExtreme,
-    MlCalibration,
-    DriftDetected,
-}
-
-/// Trading state for circuit breakers
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TradingState {
-    pub consecutive_losses: u8,
-    pub drawdown_24h: f64,
-    pub btc_correlation_1h: f64,
-    pub liquidity_ratio: f64,
-    pub funding_rate: f64,
-}
-
-impl Default for TradingState {
-    fn default() -> Self {
-        TradingState {
-            consecutive_losses: 0,
-            drawdown_24h: 0.0,
-            btc_correlation_1h: 1.0,
-            liquidity_ratio: 1.0,
-            funding_rate: 0.0,
+impl SignalInput {
+    pub fn new(
+        bars_5m: Vec<Bar>,
+        bars_15m: Vec<Bar>,
+        bars_1h: Vec<Bar>,
+        btc_bars_1h: Vec<Bar>,
+        eth_bars_1h: Vec<Bar>,
+        account_balance: f64,
+        current_position: Option<f64>,
+    ) -> Self {
+        Self {
+            bars_5m,
+            bars_15m,
+            bars_1h,
+            btc_bars_1h,
+            eth_bars_1h,
+            account_balance,
+            current_position,
         }
+    }
+
+    /// Get latest close price from 5m bars
+    pub fn latest_close(&self) -> Option<f64> {
+        self.bars_5m.last().map(|b| b.close.as_f64())
+    }
+
+    /// Get timestamp of latest bar
+    pub fn latest_timestamp(&self) -> Option<UnixNanos> {
+        self.bars_5m.last().map(|b| b.ts_event)
     }
 }
 
-/// Order type for execution
+/// Circuit breaker status
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum OrderType {
-    Limit { price: f64, post_only: bool },
-    Market { slippage_bps: u32 },
-    TWAP { duration_minutes: u32, slice_count: u32 },
+#[pyclass]
+pub struct CircuitBreakerStatus {
+    #[pyo3(get)]
+    pub is_active: bool,
+    #[pyo3(get)]
+    pub reason: String,
+    #[pyo3(get)]
+    pub triggered_at: u64,
+    #[pyo3(get)]
+    pub cooldown_remaining_ms: u64,
 }
 
-/// ML prediction result
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MlPrediction {
-    pub probability: f32,
-    pub confidence: f32,
-    pub rejected: bool,
+#[pymethods]
+impl CircuitBreakerStatus {
+    fn __repr__(&self) -> String {
+        if self.is_active {
+            format!(
+                "CircuitBreakerStatus(ACTIVE: {}, remaining={}ms)",
+                self.reason, self.cooldown_remaining_ms
+            )
+        } else {
+            "CircuitBreakerStatus(INACTIVE)".to_string()
+        }
+    }
 }

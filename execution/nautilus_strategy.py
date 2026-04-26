@@ -1,392 +1,313 @@
 """
-NautilusTrader Integration for MFT Swing-Scalp System
+NautilusTrader Strategy - MFT Swing-Scalp System
 
-Strategy hook that connects Rust signal engine to NautilusTrader execution.
+This strategy integrates the Rust signal engine via PyO3 bindings,
+providing zero-copy data passing between Nautilus Trader's Python runtime
+and the high-performance Rust signal generation engine.
 """
 
-import os
-import json
-from typing import Optional, Dict
+from __future__ import annotations
+
+from typing import Optional
 from decimal import Decimal
 
-from nautilus_trader.core.datetime import dt_to_unix_nanos
-from nautilus_trader.model.data import Bar, BarType
-from nautilus_trader.model.enums import OrderSide, TimeInForce
-from nautilus_trader.model.identifiers import InstrumentId, Symbol, Venue
+from nautilus_trader.core.datetime import millis_to_nanos
+from nautilus_trader.model.data import BarType, Bar
+from nautilus_trader.model.enums import OrderSide, OrderType, TimeInForce
+from nautilus_trader.model.identifiers import InstrumentId, StrategyId, TradeId
 from nautilus_trader.model.objects import Price, Quantity
-from nautilus_trader.live.config import LiveConfig
-from nautilus_trader.strategy.strategy import Strategy
+from nautilus_trader.live.strategy import Strategy
+
+# Import Rust engine via PyO3
+try:
+    from mft_engine import (
+        SignalRouter,
+        CircuitBreakerManager,
+        SignalType as RustSignalType,
+        ConfluenceScore,
+    )
+    RUST_ENGINE_AVAILABLE = True
+except ImportError:
+    RUST_ENGINE_AVAILABLE = False
+    print("WARNING: Rust engine not available. Using fallback mode.")
 
 
 class MftSwingScalpStrategy(Strategy):
     """
-    MFT Swing-Scalp strategy integrated with NautilusTrader.
+    Multi-timeframe swing-scalp strategy using Rust signal engine.
     
-    Connects to Rust signal engine via shared state or IPC.
-    Implements multi-stage exits and circuit breakers.
+    Features:
+    - BBW Z-Score multi-timeframe volatility analysis
+    - ADX/Choppiness regime filtering
+    - BTC/ETH correlation-based baseline routing
+    - ML inference with Bayesian confidence shrinkage
+    - Kelly-ATR-Liquidity adaptive position sizing
+    - Circuit breakers for risk management
     """
 
-    def __init__(self, config: LiveConfig):
-        super().__init__(config)
+    def __init__(
+        self,
+        instrument_ids: list[InstrumentId],
+        btc_bar_type: BarType,
+        eth_bar_type: BarType,
+        bar_types_5m: list[BarType],
+        bar_types_15m: list[BarType],
+        bar_types_1h: list[BarType],
+        account_balance: float = 100_000.0,
+        ml_model_path: Optional[str] = None,
+        min_confluence: float = 0.65,
+        max_daily_drawdown: float = 0.05,
+    ) -> None:
+        super().__init__()
+
+        self.instrument_ids = instrument_ids
+        self.btc_bar_type = btc_bar_type
+        self.eth_bar_type = eth_bar_type
+        self.bar_types_5m = bar_types_5m
+        self.bar_types_15m = bar_types_15m
+        self.bar_types_1h = bar_types_1h
         
-        # Configuration
-        self.symbol = config.instrument_id.symbol.value
-        self.rust_engine_path = getattr(config, "rust_engine_path", None)
-        self.max_position_pct = getattr(config, "max_position_pct", 0.02)
-        self.initial_equity = getattr(config, "initial_equity", 10000.0)
-        
-        # State
-        self.current_equity = self.initial_equity
-        self.position_open = False
-        self.entry_price = 0.0
-        self.tp1_hit = False
-        self.tp2_hit = False
-        
-        # Circuit breaker state
-        self.consecutive_losses = 0
-        self.daily_pnl = 0.0
-        
-        # Feature cache for Rust engine
-        self.feature_cache = {}
-        
-        # Correlation detector (Python fallback)
-        self.corr_detector = None
-        
-    def on_start(self):
-        """Called when strategy starts."""
-        self.log.info(f"Starting MFT Swing-Scalp for {self.symbol}")
-        
-        # Request historical data for warm-up
-        self.request_bars(
-            bar_type=self.bar_type,
-            start=self.config.start_time,
-            end=self.config.end_time,
-        )
-        
-        # Initialize correlation detector if BTC is available
-        btc_id = InstrumentId(Symbol("BTC"), Venue("BINANCE"))
-        if btc_id != self.config.instrument_id:
-            self.subscribe_bars(BarType.from_str(f"{btc_id}-5M-LAST-EXTERNAL"))
-    
-    def on_bar(self, bar: Bar):
-        """Called on each new bar."""
-        # Convert Nautilus Bar → Rust SignalInput
-        rust_input = self._map_bar_to_rust(bar)
-        
-        if rust_input is None:
-            return
-        
-        # Process through signal logic (would call Rust in production)
-        signal = self._process_signal(rust_input, bar)
-        
-        # Execute if signal != Flat
-        if signal["signal"] != "Flat":
-            self._execute_signal(bar.instrument_id, signal)
-    
-    def _map_bar_to_rust(self, bar: Bar) -> Optional[Dict]:
-        """Convert Nautilus Bar to Rust SignalInput format."""
-        try:
-            # Extract OHLCV
-            ohlcv = {
-                "open": float(bar.open),
-                "high": float(bar.high),
-                "low": float(bar.low),
-                "close": float(bar.close),
-                "volume": float(bar.volume),
-            }
+        self.account_balance = account_balance
+        self.ml_model_path = ml_model_path
+        self.min_confluence = min_confluence
+        self.max_daily_drawdown = max_daily_drawdown
+
+        # Initialize Rust engine if available
+        if RUST_ENGINE_AVAILABLE:
+            self.router = SignalRouter()
+            self.router.min_confluence = min_confluence
+            self.router.set_account_balance(account_balance)
             
-            # Get cached features or compute defaults
-            cvd = self.feature_cache.get("cvd", 0.0)
-            cvd_delta = self.feature_cache.get("cvd_delta", 0.0)
-            funding_rate = self.feature_cache.get("funding_rate", 0.0)
+            self.circuit_breaker = CircuitBreakerManager()
+            self.circuit_breaker.max_daily_drawdown = max_daily_drawdown
             
-            # BBW Z-Score would be computed by Rust engine
-            bbw_z_5m = self.feature_cache.get("bbw_z_5m", 0.0)
-            bbw_z_15m = self.feature_cache.get("bbw_z_15m", 0.0)
-            
-            # ADX/Choppiness
-            adx_14 = self.feature_cache.get("adx_14", 0.0)
-            choppiness_14 = self.feature_cache.get("choppiness_14", 50.0)
-            
-            # Correlation
-            btc_corr = self.feature_cache.get("btc_correlation", 1.0)
-            
-            return {
-                "timestamp": bar.ts_event // 1_000_000,  # Convert to ms
-                "ohlcv": ohlcv,
-                "cvd": cvd,
-                "cvd_delta": cvd_delta,
-                "funding_rate": funding_rate,
-                "bbw_z_5m": bbw_z_5m,
-                "bbw_z_15m": bbw_z_15m,
-                "adx_14": adx_14,
-                "choppiness_14": choppiness_14,
-                "btc_correlation": btc_corr,
-            }
-            
-        except Exception as e:
-            self.log.error(f"Error mapping bar to Rust input: {e}")
-            return None
-    
-    def _process_signal(self, rust_input: Dict, bar: Bar) -> Dict:
-        """
-        Process signal through Rust engine or Python fallback.
-        
-        In production, this would:
-        1. Serialize rust_input to JSON/binary
-        2. Call Rust engine via FFI or IPC
-        3. Deserialize SignalOutput
-        """
-        # Python fallback implementation
-        bbw_z = rust_input.get("bbw_z_5m", 0.0)
-        adx = rust_input.get("adx_14", 0.0)
-        
-        # Simple rule-based signal
-        signal = "Flat"
-        confidence = 0.5
-        reason = []
-        
-        # BBW expansion signal
-        if bbw_z > 1.5:
-            signal = "Long"
-            confidence = min(0.8, 0.5 + bbw_z * 0.1)
-            reason.append("BBW expansion")
-        elif bbw_z < -1.5:
-            signal = "Short"
-            confidence = min(0.8, 0.5 + abs(bbw_z) * 0.1)
-            reason.append("BBW contraction")
-        
-        # ADX confirmation
-        if adx > 25.0:
-            confidence *= 1.1
-            reason.append(f"ADX trend ({adx:.0f})")
-        
-        # Check circuit breakers
-        if not self._allow_trade():
-            signal = "Flat"
-            reason.append("Circuit breaker active")
-        
-        # Calculate position size
-        atr = (rust_input["ohlcv"]["high"] - rust_input["ohlcv"]["low"])
-        size_pct = self._calculate_position_size(confidence, atr / rust_input["ohlcv"]["close"])
-        
-        # Calculate stops and targets
-        close = rust_input["ohlcv"]["close"]
-        sl_distance = atr * 1.5
-        tp1_distance = max(close * 0.015, atr)
-        tp2_distance = max(close * 0.03, atr * 2)
-        
-        if signal == "Long":
-            stop_loss = close - sl_distance
-            tp1 = close + tp1_distance
-            tp2 = close + tp2_distance
-        elif signal == "Short":
-            stop_loss = close + sl_distance
-            tp1 = close - tp1_distance
-            tp2 = close - tp2_distance
+            if ml_model_path:
+                try:
+                    self.router.load_ml_model(ml_model_path)
+                    self.log.info(f"Loaded ML model from {ml_model_path}")
+                except Exception as e:
+                    self.log.warning(f"Failed to load ML model: {e}")
         else:
-            stop_loss = tp1 = tp2 = close
+            self.router = None
+            self.circuit_breaker = None
+
+        # State tracking
+        self._bars_5m: dict[BarType, list[Bar]] = {bt: [] for bt in bar_types_5m}
+        self._bars_15m: dict[BarType, list[Bar]] = {bt: [] for bt in bar_types_15m}
+        self._bars_1h: dict[BarType, list[Bar]] = {bt: [] for bt in bar_types_1h}
+        self._btc_bars: list[Bar] = []
+        self._eth_bars: list[Bar] = []
         
-        return {
-            "signal": signal,
-            "confidence": confidence,
-            "position_size_pct": size_pct,
-            "stop_loss": stop_loss,
-            "take_profit_1": tp1,
-            "take_profit_2": tp2,
-            "reason": ", ".join(reason) if reason else "No confluence",
-        }
-    
-    def _execute_signal(self, instrument_id: InstrumentId, signal: Dict):
-        """Execute signal via NautilusTrader."""
-        if signal["signal"] == "Flat":
+        self._last_signal_time: dict[InstrumentId, int] = {}
+        self._active_positions: dict[InstrumentId, bool] = {}
+
+    def on_start(self) -> None:
+        """Initialize subscriptions when strategy starts."""
+        self.log.info(f"Starting MFT Swing-Scalp Strategy")
+        self.log.info(f"Rust Engine Available: {RUST_ENGINE_AVAILABLE}")
+        
+        if RUST_ENGINE_AVAILABLE:
+            self.log.info(f"Status: {self.router.get_status()}")
+
+        # Subscribe to all required bar types
+        for bar_type in self.bar_types_5m + self.bar_types_15m + self.bar_types_1h:
+            self.subscribe_bars(bar_type)
+        
+        self.subscribe_bars(self.btc_bar_type)
+        self.subscribe_bars(self.eth_bar_type)
+
+    def on_stop(self) -> None:
+        """Cleanup when strategy stops."""
+        self.log.info("Stopping MFT Swing-Scalp Strategy")
+
+    def on_bar(self, bar: Bar) -> None:
+        """
+        Called when a new bar is received.
+        Updates Rust engine and generates signals.
+        """
+        # Store bar in appropriate timeframe bucket
+        bar_type = bar.bar_type
+        
+        if bar_type in self._bars_5m:
+            self._update_and_store(bar, self._bars_5m[bar_type], "5m")
+        elif bar_type in self._bars_15m:
+            self._update_and_store(bar, self._bars_15m[bar_type], "15m")
+        elif bar_type in self._bars_1h:
+            self._update_and_store(bar, self._bars_1h[bar_type], "1h")
+        elif bar_type == self.btc_bar_type:
+            self._btc_bars.append(bar)
+            if len(self._btc_bars) > 100:
+                self._btc_bars.pop(0)
+        elif bar_type == self.eth_bar_type:
+            self._eth_bars.append(bar)
+            if len(self._eth_bars) > 100:
+                self._eth_bars.pop(0)
+
+        # Update correlation detector when both BTC and ETH bars arrive
+        if self.router and len(self._btc_bars) > 24 and len(self._eth_bars) > 24:
+            try:
+                self.router.update_correlation(self._btc_bars[-1], self._eth_bars[-1])
+            except Exception as e:
+                self.log.error(f"Correlation update failed: {e}")
+
+        # Generate signals on 5m bars
+        if bar_type in self._bars_5m and self.router:
+            self._check_signals(bar)
+
+    def _update_and_store(self, bar: Bar, storage: list[Bar], timeframe: str) -> None:
+        """Store bar and update Rust engine."""
+        storage.append(bar)
+        if len(storage) > 200:  # Keep last 200 bars
+            storage.pop(0)
+        
+        if self.router:
+            try:
+                self.router.update(bar, timeframe)
+            except Exception as e:
+                self.log.error(f"Engine update failed for {timeframe}: {e}")
+
+    def _check_signals(self, trigger_bar: Bar) -> None:
+        """Check for trading signals and execute orders."""
+        if not self.router:
             return
-        
-        # Check if we already have a position
-        if self.position_open:
-            self.log.info("Position already open, skipping signal")
+
+        # Check circuit breakers
+        if self.circuit_breaker and self.circuit_breaker.is_active():
+            status = self.circuit_breaker.get_status()[0]
+            self.log.warning(f"Circuit breaker active: {status.reason}")
             return
+
+        # Get current instrument from bar
+        instrument_id = trigger_bar.bar_type.instrument_id
         
-        # Get current price
-        current_price = self.cache.quote_tick(instrument_id).mid
-        
-        # Calculate quantity
-        notional = self.current_equity * signal["position_size_pct"]
-        quantity = notional / current_price
-        
-        # Round to instrument precision
+        # Skip if we already have an active position
+        if self._active_positions.get(instrument_id, False):
+            return
+
+        # Check cooldown (max 1 signal per minute per instrument)
+        current_time_ns = trigger_bar.ts_event
+        last_signal = self._last_signal_time.get(instrument_id, 0)
+        if current_time_ns - last_signal < 60_000_000_000:  # 1 minute in nanos
+            return
+
+        # Get instrument for precision calculations
         instrument = self.cache.instrument(instrument_id)
-        quantity = Quantity.from_str(f"{quantity:.{instrument.size_precision}f}")
+        if not instrument:
+            return
+
+        # Calculate ATR (simplified - would use real ATR in production)
+        atr = self._calculate_atr(instrument_id)
+        if atr <= 0:
+            return
+
+        # Get 24h volume (from cache or external source)
+        volume_24h = self._get_volume_24h(instrument_id)
+
+        # Generate signal
+        try:
+            current_price = float(trigger_bar.close)
+            signal = self.router.generate_signal(
+                str(instrument_id),
+                current_price,
+                atr,
+                volume_24h,
+            )
+
+            if signal:
+                self._execute_signal(signal, instrument)
+                self._last_signal_time[instrument_id] = current_time_ns
+                
+        except Exception as e:
+            self.log.error(f"Signal generation failed: {e}")
+
+    def _calculate_atr(self, instrument_id: InstrumentId) -> float:
+        """Calculate ATR from stored bars (simplified)."""
+        bars_1h = self._bars_1h.get(list(self._bars_1h.keys())[0], [])
+        if len(bars_1h) < 15:
+            return 0.0
+
+        # Simple ATR approximation
+        tr_sum = 0.0
+        for i in range(1, min(15, len(bars_1h))):
+            high = float(bars_1h[i].high)
+            low = float(bars_1h[i].low)
+            prev_close = float(bars_1h[i-1].close)
+            tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
+            tr_sum += tr
+
+        return tr_sum / 14.0
+
+    def _get_volume_24h(self, instrument_id: InstrumentId) -> float:
+        """Get 24h volume (placeholder - would use real data)."""
+        # In production, fetch from exchange API or cache
+        return 50_000_000.0  # Default $50M
+
+    def _execute_signal(self, signal, instrument) -> None:
+        """Execute order based on signal."""
+        # Determine order side
+        side = OrderSide.BUY if "Long" in str(signal.signal_type) else OrderSide.SELL
+
+        # Calculate quantity
+        entry_price = Price.from_str(str(signal.entry_price))
+        stop_loss = Price.from_str(str(signal.stop_loss))
         
-        # Create order
-        side = OrderSide.BUY if signal["signal"] == "Long" else OrderSide.SELL
+        # Risk-based position sizing
+        risk_amount = self.account_balance * signal.position_size_pct
+        price_risk = abs(float(entry_price) - float(stop_loss))
         
+        if price_risk <= 0:
+            return
+            
+        quantity = risk_amount / price_risk
+        quantity = Quantity.from_str(str(round(quantity, instrument.size_precision)))
+
+        # Submit market order
         order = self.order_factory.market(
-            instrument_id=instrument_id,
+            instrument_id=instrument.id,
             order_side=side,
             quantity=quantity,
-            time_in_force=TimeInForce.IOC,
+            time_in_force=TimeInForce.GTC,
         )
-        
-        # Submit order
+
         self.submit_order(order)
-        
-        # Store trade info
-        self.position_open = True
-        self.entry_price = float(current_price)
-        self.current_tp1 = signal["take_profit_1"]
-        self.current_tp2 = signal["take_profit_2"]
-        self.current_sl = signal["stop_loss"]
-        self.trade_signal = signal
+        self._active_positions[instrument.id] = True
         
         self.log.info(
-            f"Opened {signal['signal']} position: "
-            f"entry={self.entry_price}, SL={self.current_sl}, "
-            f"TP1={self.current_tp1}, TP2={self.current_tp2}, "
-            f"reason={signal['reason']}"
+            f"Signal executed: {signal.signal_type} | "
+            f"Price: {signal.entry_price} | "
+            f"Qty: {quantity} | "
+            f"Confidence: {signal.confidence:.3f} | "
+            f"Confluence: {signal.confluence_score:.3f}"
         )
-    
-    def on_bar_update(self, bar: Bar):
-        """Check for exit conditions on each bar."""
-        if not self.position_open:
-            return
-        
-        current_price = float(bar.close)
-        
-        # Check TP1
-        if not self.tp1_hit:
-            if self.trade_signal["signal"] == "Long" and current_price >= self.current_tp1:
-                self._close_partial(0.3, "TP1 hit")
-                self.tp1_hit = True
-            elif self.trade_signal["signal"] == "Short" and current_price <= self.current_tp1:
-                self._close_partial(0.3, "TP1 hit")
-                self.tp1_hit = True
-        
-        # Check TP2 (momentum decay - simplified)
-        if not self.tp2_hit and self.tp1_hit:
-            # Would check BBW Z-Score here
-            self._close_partial(0.4, "TP2")
-            self.tp2_hit = True
-        
-        # Check stop loss
-        if self.trade_signal["signal"] == "Long" and current_price <= self.current_sl:
-            self._close_full("Stop loss")
-        elif self.trade_signal["signal"] == "Short" and current_price >= self.current_sl:
-            self._close_full("Stop loss")
-    
-    def _close_partial(self, pct: float, reason: str):
-        """Close partial position."""
-        if not self.position_open:
-            return
-        
-        instrument_id = self.config.instrument_id
-        instrument = self.cache.instrument(instrument_id)
-        
-        # Get current position
-        position = self.cache.position(instrument_id)
-        if position is None or position.is_closed:
-            return
-        
-        # Calculate quantity to close
-        close_qty = position.quantity * Decimal(str(pct))
-        close_qty = Quantity.from_str(f"{close_qty:.{instrument.size_precision}f}")
-        
-        # Create close order
-        side = OrderSide.SELL if position.side == OrderSide.BUY else OrderSide.BUY
-        
-        order = self.order_factory.market(
-            instrument_id=instrument_id,
-            order_side=side,
-            quantity=close_qty,
-            time_in_force=TimeInForce.IOC,
-        )
-        
-        self.submit_order(order)
-        self.log.info(f"Closed {pct*100:.0f}% position: {reason}")
-    
-    def _close_full(self, reason: str):
-        """Close full position."""
-        if not self.position_open:
-            return
-        
-        instrument_id = self.config.instrument_id
-        position = self.cache.position(instrument_id)
-        
-        if position is None or position.is_closed:
-            return
-        
-        # Close entire position
-        side = OrderSide.SELL if position.side == OrderSide.BUY else OrderSide.BUY
-        
-        order = self.order_factory.market(
-            instrument_id=instrument_id,
-            order_side=side,
-            quantity=position.quantity,
-            time_in_force=TimeInForce.IOC,
-        )
-        
-        self.submit_order(order)
-        
-        self.position_open = False
-        self.tp1_hit = False
-        self.tp2_hit = False
-        
-        self.log.info(f"Closed position: {reason}")
-    
-    def _allow_trade(self) -> bool:
-        """Check circuit breakers."""
-        # Consecutive losses
-        if self.consecutive_losses >= 4:
-            self.log.warning("Circuit breaker: Loss streak")
-            return False
-        
-        # Daily drawdown
-        if self.daily_pnl < -self.initial_equity * 0.06:
-            self.log.warning("Circuit breaker: Max drawdown")
-            return False
-        
-        return True
-    
-    def _calculate_position_size(self, confidence: float, atr_pct: float) -> float:
-        """Calculate position size based on Kelly-ATR-Liquidity model."""
-        # Base Kelly (simplified)
-        base_size = 0.01  # 1% base risk
-        
-        # Confidence adjustment
-        conf_factor = min(1.0, confidence)
-        
-        # ATR adjustment (reduce size for high volatility)
-        avg_atr = 0.02  # 2% average ATR
-        atr_factor = 1.0 / (1.0 + max(0, (atr_pct - avg_atr) * 50))
-        
-        # Final size
-        size = base_size * conf_factor * atr_factor
-        
-        # Clamp
-        return max(0.001, min(0.02, size))
 
+    def on_fill(self, fill) -> None:
+        """Handle order fills."""
+        if fill.order_side == OrderSide.BUY:
+            # Opening long or closing short
+            pass
+        else:
+            # Opening short or closing long
+            pass
 
-# Example configuration
-def create_live_config(
-    symbol: str = "SOL",
-    venue: str = "HYPERLIQUID",
-    testnet: bool = True,
-) -> LiveConfig:
-    """Create NautilusTrader live config for MFT strategy."""
-    
-    config = LiveConfig(
-        trader_id="MFT_HL_01",
-        log_level="INFO",
-        strategy_id="MFT_SWING_SCALP",
-        instrument_id=InstrumentId(Symbol(symbol), Venue(venue)),
-        bar_type=BarType.from_str(f"{symbol}-{venue}-5M-BID-INTERNAL"),
-        initial_equity=10000.0,
-    )
-    
-    # Add Hyperliquid-specific config
-    if testnet:
-        config.gateway_url = "https://testnet.hyperliquid.xyz"
-    else:
-        config.gateway_url = "https://api.hyperliquid.xyz"
-    
-    return config
+    def on_position_opened(self, position) -> None:
+        """Called when position is opened."""
+        self.log.info(f"Position opened: {position}")
+
+    def on_position_closed(self, position) -> None:
+        """Called when position is closed."""
+        self.log.info(f"Position closed: {position}")
+        
+        # Record PnL for circuit breakers
+        if self.circuit_breaker and position.realized_pnl:
+            pnl = float(position.realized_pnl)
+            if pnl < 0:
+                self.circuit_breaker.record_loss(pnl)
+            else:
+                self.circuit_breaker.record_win(pnl)
+        
+        # Reset position flag
+        self._active_positions[position.instrument_id] = False
+
+    def on_halted(self, instrument_id: InstrumentId) -> None:
+        """Handle trading halt."""
+        self.log.warning(f"Trading halted for {instrument_id}")

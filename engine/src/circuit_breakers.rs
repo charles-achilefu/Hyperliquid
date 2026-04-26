@@ -1,244 +1,198 @@
-//! Circuit Breaker Module
-//! 
-//! Implements safety mechanisms to pause trading under adverse conditions.
+//! Circuit Breakers: Safety mechanisms for live trading
+//! Monitors loss streaks, drawdown, and correlation breaks
 
-use crate::types::{BreakReason, TradingState};
+use pyo3::prelude::*;
+use std::time::{SystemTime, UNIX_EPOCH, Duration};
+use crate::types::CircuitBreakerStatus;
 
-/// Default circuit breaker configuration
-pub struct CircuitBreakerConfig {
-    /// Maximum consecutive losses before pause
-    pub max_consecutive_losses: u8,
-    /// Maximum 24h drawdown percentage
-    pub max_drawdown_24h_pct: f64,
-    /// Correlation break threshold
-    pub correlation_break_threshold: f64,
-    /// Liquidity drop threshold
-    pub liquidity_drop_threshold: f64,
-    /// Extreme funding rate threshold
-    pub funding_extreme_threshold: f64,
-    /// Brier score threshold for ML pause
-    pub brier_score_threshold: f32,
-    /// KL divergence threshold for drift pause
-    pub kl_divergence_threshold: f32,
+#[pyclass]
+pub struct CircuitBreakerManager {
+    #[pyo3(get)]
+    pub max_loss_streak: u32,
+    #[pyo3(get)]
+    pub max_daily_drawdown: f64,
+    #[pyo3(get)]
+    pub max_correlation_break: f64,
+    current_loss_streak: u32,
+    daily_pnl: f64,
+    starting_balance: f64,
+    last_reset: u64,
+    active_breaks: Vec<ActiveBreak>,
 }
 
-impl Default for CircuitBreakerConfig {
-    fn default() -> Self {
-        CircuitBreakerConfig {
-            max_consecutive_losses: 4,
-            max_drawdown_24h_pct: 0.06,
-            correlation_break_threshold: 0.70,
-            liquidity_drop_threshold: 0.40,
-            funding_extreme_threshold: 0.001,
-            brier_score_threshold: 0.22,
-            kl_divergence_threshold: 0.15,
-        }
-    }
+struct ActiveBreak {
+    reason: String,
+    triggered_at: u64,
+    cooldown_ms: u64,
 }
 
-/// Circuit breaker state
-#[derive(Debug, Clone)]
-pub struct CircuitBreakerState {
-    /// Whether trading is currently paused
-    pub is_paused: bool,
-    /// Reason for pause (if any)
-    pub pause_reason: Option<BreakReason>,
-    /// Pause start timestamp
-    pub pause_start: Option<i64>,
-    /// Consecutive loss count
-    pub consecutive_losses: u8,
-    /// Current drawdown
-    pub drawdown_24h: f64,
-}
+#[pymethods]
+impl CircuitBreakerManager {
+    #[new]
+    fn new() -> Self {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
 
-impl Default for CircuitBreakerState {
-    fn default() -> Self {
-        CircuitBreakerState {
-            is_paused: false,
-            pause_reason: None,
-            pause_start: None,
-            consecutive_losses: 0,
-            drawdown_24h: 0.0,
-        }
-    }
-}
-
-/// Circuit Breaker engine
-pub struct CircuitBreaker {
-    config: CircuitBreakerConfig,
-    state: CircuitBreakerState,
-    /// Peak equity for drawdown calculation
-    peak_equity: f64,
-    /// Current equity
-    current_equity: f64,
-}
-
-impl CircuitBreaker {
-    pub fn new() -> Self {
-        CircuitBreaker {
-            config: CircuitBreakerConfig::default(),
-            state: CircuitBreakerState::default(),
-            peak_equity: 10000.0,
-            current_equity: 10000.0,
-        }
-    }
-
-    pub fn with_config(config: CircuitBreakerConfig) -> Self {
-        CircuitBreaker {
-            config,
-            state: CircuitBreakerState::default(),
-            peak_equity: 10000.0,
-            current_equity: 10000.0,
-        }
-    }
-
-    /// Update equity and check drawdown
-    pub fn update_equity(&mut self, equity: f64) {
-        self.current_equity = equity;
-        
-        // Update peak
-        if equity > self.peak_equity {
-            self.peak_equity = equity;
-        }
-
-        // Calculate drawdown
-        if self.peak_equity > 0.0 {
-            self.state.drawdown_24h = (self.peak_equity - equity) / self.peak_equity;
+        Self {
+            max_loss_streak: 5,
+            max_daily_drawdown: 0.05, // 5% daily max
+            max_correlation_break: 0.3, // Max allowed correlation shift
+            current_loss_streak: 0,
+            daily_pnl: 0.0,
+            starting_balance: 100_000.0,
+            last_reset: now,
+            active_breaks: Vec::new(),
         }
     }
 
     /// Record a losing trade
-    pub fn record_loss(&mut self) {
-        self.state.consecutive_losses += 1;
+    fn record_loss(&mut self, pnl: f64) -> PyResult<CircuitBreakerStatus> {
+        if pnl >= 0.0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "record_loss() should only be called for negative PnL"
+            ));
+        }
+
+        self.current_loss_streak += 1;
+        self.daily_pnl += pnl;
+
+        // Check loss streak breaker
+        if self.current_loss_streak >= self.max_loss_streak {
+            return self.trigger_break(
+                format!("Loss streak: {} consecutive losses", self.current_loss_streak),
+                3600_000, // 1 hour cooldown
+            );
+        }
+
+        // Check daily drawdown breaker
+        let drawdown = -self.daily_pnl / self.starting_balance;
+        if drawdown >= self.max_daily_drawdown {
+            return self.trigger_break(
+                format!("Daily drawdown: {:.2}% (max: {:.2}%)", drawdown * 100.0, self.max_daily_drawdown * 100.0),
+                86400_000, // 24 hour cooldown
+            );
+        }
+
+        Ok(CircuitBreakerStatus {
+            is_active: false,
+            reason: String::new(),
+            triggered_at: 0,
+            cooldown_remaining_ms: 0,
+        })
     }
 
-    /// Record a winning trade (reset loss counter)
-    pub fn record_win(&mut self) {
-        self.state.consecutive_losses = 0;
+    /// Record a winning trade (resets loss streak)
+    fn record_win(&mut self, pnl: f64) {
+        if pnl > 0.0 {
+            self.current_loss_streak = 0;
+        }
+        self.daily_pnl += pnl;
     }
 
-    /// Check all circuit breaker conditions
-    pub fn check_circuit_breakers(&self, trading_state: &TradingState) -> Option<BreakReason> {
-        // Check consecutive losses
-        if trading_state.consecutive_losses >= self.config.max_consecutive_losses {
-            return Some(BreakReason::LossStreak);
-        }
-
-        // Check drawdown
-        if trading_state.drawdown_24h >= self.config.max_drawdown_24h_pct {
-            return Some(BreakReason::MaxDrawdown);
-        }
-
-        // Check correlation break
-        if trading_state.btc_correlation_1h < self.config.correlation_break_threshold {
-            return Some(BreakReason::CorrelationBreak);
-        }
-
-        // Check liquidity drop
-        if trading_state.liquidity_ratio < self.config.liquidity_drop_threshold {
-            return Some(BreakReason::LiquidityDrop);
-        }
-
-        // Check extreme funding
-        if trading_state.funding_rate.abs() >= self.config.funding_extreme_threshold {
-            return Some(BreakReason::FundingExtreme);
-        }
-
-        None
-    }
-
-    /// Check ML calibration status
-    pub fn check_ml_calibration(&self, brier_score: f32) -> bool {
-        brier_score > self.config.brier_score_threshold
-    }
-
-    /// Check drift detection
-    pub fn check_drift(&self, kl_divergence: f32) -> bool {
-        kl_divergence > self.config.kl_divergence_threshold
-    }
-
-    /// Attempt to allow a trade (returns true if allowed)
-    pub fn allow_trade(&mut self, trading_state: &TradingState) -> bool {
-        // If already paused, check if we should resume
-        if self.state.is_paused {
-            return false;
-        }
-
-        // Check all conditions
-        if let Some(reason) = self.check_circuit_breakers(trading_state) {
-            self.pause(reason);
-            return false;
-        }
-
-        true
-    }
-
-    /// Pause trading
-    pub fn pause(&mut self, reason: BreakReason) {
-        self.state.is_paused = true;
-        self.state.pause_reason = Some(reason.clone());
-        self.state.pause_start = Some(chrono::Utc::now().timestamp());
+    /// Check for correlation regime break
+    fn check_correlation_break(&mut self, old_corr: f64, new_corr: f64) -> PyResult<CircuitBreakerStatus> {
+        let shift = (old_corr - new_corr).abs();
         
-        log::warn!("Circuit breaker triggered: {:?}", reason);
-    }
-
-    /// Resume trading (manual override)
-    pub fn resume(&mut self) {
-        self.state.is_paused = false;
-        self.state.pause_reason = None;
-        self.state.pause_start = None;
-        self.state.consecutive_losses = 0;
-        
-        log::info!("Circuit breaker reset - trading resumed");
-    }
-
-    /// Get time since pause started (in seconds)
-    pub fn pause_duration(&self) -> Option<i64> {
-        if let Some(start) = self.state.pause_start {
-            Some(chrono::Utc::now().timestamp() - start)
-        } else {
-            None
-        }
-    }
-
-    /// Check if auto-resume conditions are met
-    pub fn should_auto_resume(&self) -> bool {
-        if !self.state.is_paused {
-            return true;
+        if shift > self.max_correlation_break {
+            return self.trigger_break(
+                format!("Correlation break: shift of {:.3} detected", shift),
+                7200_000, // 2 hour cooldown
+            );
         }
 
-        // Auto-resume after 1 hour for loss streak
-        if let Some(ref reason) = self.state.pause_reason {
-            if matches!(reason, BreakReason::LossStreak) {
-                if let Some(duration) = self.pause_duration() {
-                    return duration >= 3600; // 1 hour
-                }
+        Ok(CircuitBreakerStatus {
+            is_active: false,
+            reason: String::new(),
+            triggered_at: 0,
+            cooldown_remaining_ms: 0,
+        })
+    }
+
+    /// Check if any circuit breaker is active
+    fn is_active(&self) -> bool {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        for brk in &self.active_breaks {
+            let elapsed = now - brk.triggered_at;
+            if elapsed < brk.cooldown_ms {
+                return true;
             }
         }
 
         false
     }
 
-    /// Get current state
-    pub fn get_state(&self) -> &CircuitBreakerState {
-        &self.state
+    /// Get status of all circuit breakers
+    fn get_status(&self) -> Vec<CircuitBreakerStatus> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        self.active_breaks.iter().map(|brk| {
+            let elapsed = now - brk.triggered_at;
+            let remaining = if elapsed < brk.cooldown_ms {
+                brk.cooldown_ms - elapsed
+            } else {
+                0
+            };
+
+            CircuitBreakerStatus {
+                is_active: remaining > 0,
+                reason: brk.reason.clone(),
+                triggered_at: brk.triggered_at,
+                cooldown_remaining_ms: remaining,
+            }
+        }).collect()
     }
 
-    /// Get configuration
-    pub fn get_config(&self) -> &CircuitBreakerConfig {
-        &self.config
+    /// Reset daily counters (call at start of trading day)
+    fn reset_daily(&mut self) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        self.daily_pnl = 0.0;
+        self.last_reset = now;
+        self.current_loss_streak = 0;
     }
 
-    /// Reset all state
-    pub fn reset(&mut self) {
-        self.state = CircuitBreakerState::default();
-        self.peak_equity = self.current_equity;
+    /// Set starting balance for drawdown calculations
+    fn set_starting_balance(&mut self, balance: f64) {
+        self.starting_balance = balance;
+    }
+
+    /// Manual override to clear all breaks (use with caution)
+    fn clear_all_breaks(&mut self) {
+        self.active_breaks.clear();
     }
 }
 
-impl Default for CircuitBreaker {
-    fn default() -> Self {
-        Self::new()
+impl CircuitBreakerManager {
+    fn trigger_break(&mut self, reason: String, cooldown_ms: u64) -> PyResult<CircuitBreakerStatus> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        self.active_breaks.push(ActiveBreak {
+            reason: reason.clone(),
+            triggered_at: now,
+            cooldown_ms,
+        });
+
+        Ok(CircuitBreakerStatus {
+            is_active: true,
+            reason,
+            triggered_at: now,
+            cooldown_remaining_ms: cooldown_ms,
+        })
     }
 }
 
@@ -248,28 +202,31 @@ mod tests {
 
     #[test]
     fn test_loss_streak_breaker() {
-        let mut breaker = CircuitBreaker::new();
-        let mut state = TradingState::default();
+        let mut manager = CircuitBreakerManager::new();
+        manager.max_loss_streak = 3;
 
-        // Simulate 4 consecutive losses
-        state.consecutive_losses = 4;
-        
-        assert!(!breaker.allow_trade(&state));
-        assert!(breaker.get_state().is_paused);
+        // Record 2 losses - should not trigger
+        let _ = manager.record_loss(-100.0);
+        let _ = manager.record_loss(-100.0);
+        assert!(!manager.is_active());
+
+        // Record 3rd loss - should trigger
+        let status = manager.record_loss(-100.0).unwrap();
+        assert!(status.is_active);
+        assert!(manager.is_active());
     }
 
     #[test]
-    fn test_drawdown_breaker() {
-        let mut breaker = CircuitBreaker::new();
-        let mut state = TradingState::default();
+    fn test_win_resets_streak() {
+        let mut manager = CircuitBreakerManager::new();
+        manager.max_loss_streak = 3;
 
-        // Set large drawdown
-        state.drawdown_24h = 0.07;
-        
-        assert!(!breaker.allow_trade(&state));
-        assert_eq!(
-            breaker.get_state().pause_reason,
-            Some(BreakReason::MaxDrawdown)
-        );
+        let _ = manager.record_loss(-100.0);
+        let _ = manager.record_loss(-100.0);
+        manager.record_win(200.0); // Reset streak
+        let _ = manager.record_loss(-100.0);
+
+        // Should still have streak of 1, not 4
+        assert!(!manager.is_active());
     }
 }
