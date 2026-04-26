@@ -165,12 +165,21 @@ impl SignalRouter {
             if stop_distance > 0.0 {
                 // Simplified Kelly-ATR sizing: risk = balance * pct / stop_distance
                 // Using heuristic win_rate=0.50, win_loss_ratio=1.5 until ML model trained
-                sizer.calculate_size(stop_distance, 0.50, 1.5, volume_24h).clamp(0.005, 0.05)
+                match sizer.calculate_size(stop_distance, 0.50, 1.5, volume_24h) {
+                    Ok(size) => {
+                        // If size is 0.0 (negative edge), skip signal generation
+                        if size <= 0.0 {
+                            return Ok(None);
+                        }
+                        size.clamp(0.005, 0.05)
+                    },
+                    Err(_) => return Ok(None), // Skip signal on error
+                }
             } else {
-                0.02  // Fallback to 2% if stop distance is zero
+                return Ok(None);  // No trade if stop distance is zero
             }
         } else {
-            0.01  // Conservative default when no sizer configured
+            0.02  // Conservative default when no sizer configured
         };
 
         let timestamp_ns = std::time::SystemTime::now()

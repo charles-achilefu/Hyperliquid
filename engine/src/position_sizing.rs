@@ -26,6 +26,7 @@ impl PositionSizer {
 
     /// Calculate position size using Kelly-ATR-Liquidity model (simplified version)
     /// Returns position size as a percentage of account balance
+    /// Note: Returns 0.0 for negative edge conditions (no trade)
     fn calculate_size(
         &self,
         stop_distance: f64,
@@ -34,7 +35,7 @@ impl PositionSizer {
         volume_24h: f64,
     ) -> PyResult<f64> {
         if stop_distance <= 0.0 {
-            return Ok(0.02); // Fallback to 2% if stop distance is zero
+            return Ok(0.0); // No trade if stop distance is zero
         }
 
         // Base risk from stop distance (inverse relationship)
@@ -42,6 +43,12 @@ impl PositionSizer {
 
         // Kelly criterion adjustment
         let kelly = self.calculate_kelly(win_rate, avg_win_loss_ratio);
+        
+        // If Kelly is zero (negative edge), return 0.0 to signal no trade
+        if kelly <= 0.0 {
+            return Ok(0.0);
+        }
+        
         let kelly_adjusted = base_risk * kelly;
 
         // Liquidity adjustment (based on 24h volume)
@@ -69,8 +76,10 @@ impl PositionSizer {
         // Kelly formula: W - (1-W)/R
         let raw_kelly = win_rate - (1.0 - win_rate) / win_loss_ratio;
         
+        // Clamp negative Kelly to zero (no trade on negative expectation)
         // Apply fractional Kelly (more conservative)
-        (raw_kelly * self.kelly_fraction).clamp(0.05, 0.5)
+        let kelly_value = raw_kelly.max(0.0) * self.kelly_fraction;
+        kelly_value.clamp(0.0, 0.5) // Allow zero for negative edge cases
     }
 
     /// Update account balance
