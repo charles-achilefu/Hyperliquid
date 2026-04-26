@@ -274,7 +274,7 @@ mod tests {
             closes.push_back(98.0 + i as f64 * 2.0);
         }
 
-        let adx = compute_adx(&highs, &lows, &closes);
+        let adx = compute_adx_wilders(&highs, &lows, &closes, &mut 0.0, &mut 0.0, &mut 0.0, &mut 0.0);
         assert!(adx > 0.0);
     }
 }

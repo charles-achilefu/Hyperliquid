@@ -9,9 +9,9 @@ use crate::types::CircuitBreakerStatus;
 pub struct CircuitBreakerManager {
     #[pyo3(get)]
     pub max_loss_streak: u32,
-    #[pyo3(get)]
+    #[pyo3(get, set)]
     pub max_daily_drawdown: f64,
-    #[pyo3(get)]
+    #[pyo3(get, set)]
     pub max_correlation_break: f64,
     current_loss_streak: u32,
     daily_pnl: f64,

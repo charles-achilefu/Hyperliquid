@@ -92,11 +92,11 @@ class MftSwingScalpStrategy(Strategy):
             self.circuit_breaker = None
 
         # State tracking
-        self._bars_5m: dict[BarType, list[Bar]] = {bt: [] for bt in bar_types_5m}
-        self._bars_15m: dict[BarType, list[Bar]] = {bt: [] for bt in bar_types_15m}
-        self._bars_1h: dict[BarType, list[Bar]] = {bt: [] for bt in bar_types_1h}
-        # Replace Python list with deque for O(1) pops (GAP-PY1)
         from collections import deque
+        self._bars_5m: dict[BarType, deque[Bar]] = {bt: deque(maxlen=200) for bt in bar_types_5m}
+        self._bars_15m: dict[BarType, deque[Bar]] = {bt: deque(maxlen=200) for bt in bar_types_15m}
+        self._bars_1h: dict[BarType, deque[Bar]] = {bt: deque(maxlen=200) for bt in bar_types_1h}
+        # Replace Python list with deque for O(1) pops (GAP-PY1)
         self._btc_bars: deque[Bar] = deque(maxlen=100)
         self._eth_bars: deque[Bar] = deque(maxlen=100)
         
@@ -113,6 +113,8 @@ class MftSwingScalpStrategy(Strategy):
         
         if RUST_ENGINE_AVAILABLE:
             self.log.info(f"Status: {self.router.get_status()}")
+            # Set starting balance for circuit breaker drawdown calculations
+            self.circuit_breaker.set_starting_balance(self.account_balance)
 
         # Subscribe to all required bar types
         for bar_type in self.bar_types_5m + self.bar_types_15m + self.bar_types_1h:
@@ -129,7 +131,11 @@ class MftSwingScalpStrategy(Strategy):
         """
         Called when a new bar is received.
         Updates Rust engine and generates signals.
+        Also checks for time-based expiry of open positions.
         """
+        # Check time-based expiry for all active positions
+        self._check_time_expiry(bar.ts_event)
+        
         # Store bar in appropriate timeframe bucket
         bar_type = bar.bar_type
         
@@ -156,18 +162,6 @@ class MftSwingScalpStrategy(Strategy):
         # Generate signals on 5m bars
         if bar_type in self._bars_5m and self.router:
             self._check_signals(bar)
-
-    def _update_and_store(self, bar: Bar, storage: list[Bar], timeframe: str) -> None:
-        """Store bar and update Rust engine."""
-        storage.append(bar)
-        if len(storage) > 200:  # Keep last 200 bars
-            storage.pop(0)
-        
-        if self.router:
-            try:
-                self.router.update(bar, timeframe)
-            except Exception as e:
-                self.log.error(f"Engine update failed for {timeframe}: {e}")
 
     def _check_signals(self, trigger_bar: Bar) -> None:
         """Check for trading signals and execute orders."""
@@ -225,9 +219,14 @@ class MftSwingScalpStrategy(Strategy):
 
     def _calculate_atr(self, instrument_id: InstrumentId) -> float:
         """Calculate ATR from stored bars for the specific instrument."""
-        # Get bars for the specific instrument
-        bars_1h = self._bars_1h.get(instrument_id, [])
-        if len(bars_1h) < 15:
+        # Get bars for the specific instrument by iterating dict and matching instrument_id
+        bars_1h = None
+        for bt, bar_deque in self._bars_1h.items():
+            if bt.instrument_id == instrument_id:
+                bars_1h = bar_deque
+                break
+        
+        if bars_1h is None or len(bars_1h) < 15:
             return 0.0
 
         # Simple ATR approximation using True Range
@@ -244,8 +243,13 @@ class MftSwingScalpStrategy(Strategy):
     def _get_volume_24h(self, instrument_id: InstrumentId) -> float:
         """Get 24h volume from bar data (rolling sum of recent bars)."""
         # Use 1H bars to approximate 24h volume (last 24 bars)
-        bars_1h = self._bars_1h.get(instrument_id, [])
-        if len(bars_1h) < 24:
+        bars_1h = None
+        for bt, bar_deque in self._bars_1h.items():
+            if bt.instrument_id == instrument_id:
+                bars_1h = bar_deque
+                break
+        
+        if bars_1h is None or len(bars_1h) < 24:
             # Not enough data, use default
             return 50_000_000.0
         
@@ -317,11 +321,12 @@ class MftSwingScalpStrategy(Strategy):
         
         # Create bracket orders using OCO (One-Cancels-Other) logic
         # Entry order (market order for immediate execution)
+        # Use IOC (Immediate Or Cancel) for market orders, not GTC
         entry_order = self.order_factory.market(
             instrument_id=instrument.id,
             order_side=side,
             quantity=quantity,
-            time_in_force=TimeInForce.GTC,
+            time_in_force=TimeInForce.IOC,
         )
         
         # Stop-loss order (stop market)
@@ -413,42 +418,6 @@ class MftSwingScalpStrategy(Strategy):
         # Check if position is fully closed (all fills complete)
         # This is handled by on_position_closed callback
 
-    def on_bar(self, bar: Bar) -> None:
-        """
-        Called when a new bar is received.
-        Updates Rust engine and generates signals.
-        Also checks for time-based expiry of open positions.
-        """
-        # Check time-based expiry for all active positions
-        self._check_time_expiry(bar.ts_event)
-        
-        # Store bar in appropriate timeframe bucket
-        bar_type = bar.bar_type
-        
-        if bar_type in self._bars_5m:
-            self._update_and_store(bar, self._bars_5m[bar_type], "5m")
-        elif bar_type in self._bars_15m:
-            self._update_and_store(bar, self._bars_15m[bar_type], "15m")
-        elif bar_type in self._bars_1h:
-            self._update_and_store(bar, self._bars_1h[bar_type], "1h")
-        elif bar_type == self.btc_bar_type:
-            self._btc_bars.append(bar)
-            # No need to pop - deque with maxlen handles this automatically
-        elif bar_type == self.eth_bar_type:
-            self._eth_bars.append(bar)
-            # No need to pop - deque with maxlen handles this automatically
-
-        # Update correlation detector when both BTC and ETH bars arrive
-        if self.router and len(self._btc_bars) > 24 and len(self._eth_bars) > 24:
-            try:
-                self.router.update_correlation(self._btc_bars[-1], self._eth_bars[-1])
-            except Exception as e:
-                self.log.error(f"Correlation update failed: {e}")
-
-        # Generate signals on 5m bars
-        if bar_type in self._bars_5m and self.router:
-            self._check_signals(bar)
-
     def _check_time_expiry(self, current_time_ns: int) -> None:
         """Check and close positions that have exceeded their time expiry."""
         now = current_time_ns
@@ -463,7 +432,10 @@ class MftSwingScalpStrategy(Strategy):
             elapsed_ns = now - entry_time_ns
             
             if elapsed_ns >= expiry_ns:
-                # Position has expired - submit market close order
+                # Position has expired - cancel all open orders first to prevent double-close
+                self.cancel_all_orders(instrument_id)
+                
+                # Submit market close order
                 signal_type = pos_info.get("signal_type", "Unknown")
                 side = pos_info.get("side")
                 quantity_str = str(pos_info.get("quantity", "0"))
@@ -474,15 +446,19 @@ class MftSwingScalpStrategy(Strategy):
                 try:
                     quantity = Quantity.from_str(quantity_str)
                     
+                    # Use IOC for market close order
                     close_order = self.order_factory.market(
                         instrument_id=instrument_id,
                         order_side=close_side,
                         quantity=quantity,
-                        time_in_force=TimeInForce.GTC,
+                        time_in_force=TimeInForce.IOC,
                         reduce_only=True,
                     )
                     
                     self.submit_order(close_order)
+                    
+                    # Clean up position info to prevent stale data
+                    del self._position_info[instrument_id]
                     
                     self.log.warning(
                         f"Time expiry triggered for {instrument_id}: "
@@ -492,17 +468,36 @@ class MftSwingScalpStrategy(Strategy):
                 except Exception as e:
                     self.log.error(f"Failed to submit time expiry close order: {e}")
 
-    def _update_and_store(self, bar: Bar, storage: list[Bar], timeframe: str) -> None:
-        """Store bar and update Rust engine."""
+    def _update_and_store(self, bar: Bar, storage: deque[Bar], timeframe: str) -> None:
+        """Store bar and update Rust engine.
+        
+        Note: storage is now a deque with maxlen=200, so no manual pop needed.
+        """
         storage.append(bar)
-        if len(storage) > 200:  # Keep last 200 bars
-            storage.pop(0)
+        # No need to pop - deque with maxlen handles this automatically
         
         if self.router:
             try:
                 self.router.update(bar, timeframe)
             except Exception as e:
                 self.log.error(f"Engine update failed for {timeframe}: {e}")
+
+    def on_start(self) -> None:
+        """Initialize subscriptions when strategy starts."""
+        self.log.info(f"Starting MFT Swing-Scalp Strategy")
+        self.log.info(f"Rust Engine Available: {RUST_ENGINE_AVAILABLE}")
+        
+        if RUST_ENGINE_AVAILABLE:
+            self.log.info(f"Status: {self.router.get_status()}")
+            # Set starting balance for circuit breaker drawdown calculations
+            self.circuit_breaker.set_starting_balance(self.account_balance)
+
+        # Subscribe to all required bar types
+        for bar_type in self.bar_types_5m + self.bar_types_15m + self.bar_types_1h:
+            self.subscribe_bars(bar_type)
+        
+        self.subscribe_bars(self.btc_bar_type)
+        self.subscribe_bars(self.eth_bar_type)
 
     def on_position_closed(self, position) -> None:
         """Called when position is closed."""
@@ -518,6 +513,10 @@ class MftSwingScalpStrategy(Strategy):
         
         # Reset position flag
         self._active_positions[position.instrument_id] = False
+        
+        # Clean up position info
+        if position.instrument_id in self._position_info:
+            del self._position_info[position.instrument_id]
 
     def on_halted(self, instrument_id: InstrumentId) -> None:
         """Handle trading halt."""
