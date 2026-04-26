@@ -1,0 +1,33 @@
+[package]
+name = "mft_swing_scalp_engine"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ndarray = "0.15"
+ndarray-linalg = "0.16"
+onnxruntime = { version = "0.0.13", features = ["download-binaries"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = "0.4"
+log = "0.4"
+env_logger = "0.10"
+tokio = { version = "1", features = ["full"] }
+redis = "0.23"
+prometheus = "0.13"
+
+[lib]
+name = "mft_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "calibrator"
+path = "src/bin/calibrator.rs"
+
+[[bin]]
+name = "signal_runner"
+path = "src/bin/signal_runner.rs"
+
+[profile.release]
+opt-level = 3
+lto = true

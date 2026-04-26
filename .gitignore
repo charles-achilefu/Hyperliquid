@@ -1,0 +1,7 @@
+```
+# Dependencies
+target/
+
+# Compiled artifacts
+**/*.rs.bk
+```
