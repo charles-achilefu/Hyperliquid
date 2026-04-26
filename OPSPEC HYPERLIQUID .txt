@@ -1,0 +1,445 @@
+
+### ASSISTANT
+# 📘 MFT Swing-Scalp System — Development Specification
+*Version 1.0 | Target: Hyperliquid (Native) | Expandable: Multi-Venue*
+
+---
+
+## 🎯 Executive Summary
+
+**Vision**: Build a self-optimizing, multi-asset, mid-frequency trading (MFT) engine for >5-minute swing-scalps that detects volatility regime shifts, filters signals with ML confidence, routes execution dynamically, and scales risk adaptively — all running on Rust-native compute with NautilusTrader orchestration.
+
+**Core Edge**:
+- Volatility regime detection via **BBW Z-Score MTF alignment**
+- Signal filtering via **LightGBM/XGBoost → ONNX → native Rust inference**
+- Dynamic baseline routing via **correlation regime detector with hysteresis**
+- Asset discovery via **live universe screener with approval tracking**
+- Cold-start capability via **transfer-learning fallback + bootstrap protocol**
+- Production robustness via **Brier calibration, atomic config swaps, KL-drift monitoring**
+
+**Target Venue**: Hyperliquid (native NautilusTrader adapter)  
+**Expansion Path**: Binance, Bybit, OKX via venue-agnostic config routing  
+**Tech Stack**: Rust (signal/ML), Python (orchestration), NautilusTrader (execution), Parquet (storage), Redis (config), Prometheus (monitoring)
+
+---
+
+## 🏗️ System Architecture
+
+```
+┌─────────────────────────────────────────────────────┐
+│                    DATA LAYER                        │
+├─────────────────────────────────────────────────────┤
+│ • Hyperliquid Info API (candles, trades, funding)    │
+│ • Async backfill script → Parquet (6mo in <2hrs)     │
+│ • Strict lag rules: .shift(1) for all non-OHLCV      │
+│ • Validation: continuity, CVD sign, funding bounds   │
+└─────────────────────────────────────────────────────┘
+                          ↓
+┌─────────────────────────────────────────────────────┐
+│                CALIBRATION LAYER                     │
+├─────────────────────────────────────────────────────┤
+│ • SIMD-optimized walk-forward backtester             │
+│ • PurgedKFold splits + Pareto parameter selection    │
+│ • Per-asset LightGBM → ONNX export                   │
+│ • Transfer-learning fallback for new assets          │
+└─────────────────────────────────────────────────────┘
+                          ↓
+┌─────────────────────────────────────────────────────┐
+│                SIGNAL ENGINE (Rust)                  │
+├─────────────────────────────────────────────────────┤
+│ • BBW Z-Score MTF (5m/15m/1H) regime detection       │
+│ • Edge amplifiers: ADX/Chop, sweeps, lead-lag, flow  │
+│ • Dynamic correlation detector (BTC/ETH routing)     │
+│ • ONNX ML inference (<50µs) with confidence shrinkage│
+│ • Adaptive sizing: Kelly-ATR-liquidity model         │
+└─────────────────────────────────────────────────────┘
+                          ↓
+┌─────────────────────────────────────────────────────┐
+│             EXECUTION LAYER (NautilusTrader)         │
+├─────────────────────────────────────────────────────┤
+│ • Native Hyperliquid adapter (EIP-712 handled)       │
+│ • Multi-stage exits: TP1/Z-decay/EMA trail           │
+│ • Circuit breakers: loss streak, correlation break   │
+│ • Atomic config swapper (Redis-backed, zero downtime)│
+└─────────────────────────────────────────────────────┘
+                          ↓
+┌─────────────────────────────────────────────────────┐
+│              MONITORING & GOVERNANCE                 │
+├─────────────────────────────────────────────────────┤
+│ • Brier score calibration monitor (transition trigger)│
+│ • KL-distance drift detector (feature distribution)  │
+│ • Prometheus metrics + Grafana dashboards            │
+│ • Auto-retrain scheduler + model registry            │
+└─────────────────────────────────────────────────────┘
+```
+
+---
+
+## 🧱 Core Modules Specification
+
+### 1. Data Pipeline (`data/`)
+| Component | Responsibility | Key Interfaces |
+|-----------|---------------|----------------|
+| `backfill_hyperliquid.py` | Async fetch candles/trades/funding → Parquet | `fetch_candles()`, `compute_cvd_from_trades()` |
+| `validate_mft_data.py` | Continuity, lag compliance, sanity checks | `validate_hyperliquid_data(df)` |
+| `feature_engineering.py` | BBW Z, ADX, sweeps, flow features with strict `.shift(1)` | `compute_bbw_zscore()`, `detect_liquidity_sweep()` |
+| `universe_screener.py` | Live asset discovery, approval tracking, hysteresis | `screen()`, `_assign_sector_and_baseline()` |
+
+**Output**: `data/{SYMBOL}_HL_mft_5m.parquet` with schema:
+```rust
+struct MftBar {
+    timestamp_utc: i64,
+    open: f32, high: f32, low: f32, close: f32, volume: f32,
+    cvd: f64, cvd_delta: f32, liquidations: i16,
+    funding_rate: f32, open_interest: f32, atr: f32,
+}
+```
+
+### 2. Calibration Engine (`calibrator/`)
+| Component | Responsibility | Key Interfaces |
+|-----------|---------------|----------------|
+| `backtester.rs` | SIMD-optimized walk-forward evaluation | `optimize()`, `evaluate_params()` |
+| `pareto.rs` | Multi-objective selection (Sharpe/PF/DD) | `find_pareto_front()` |
+| `ml_training.py` | LightGBM training → ONNX export | `train_lightgbm()`, `export_onnx()` |
+| `transfer_fallback.py` | Similarity matching + ensemble fallback | `create_fallback_model()` |
+
+**Output**: 
+- `models/{SYMBOL}_mft_filter.onnx`
+- `config/calibrated/{SYMBOL}.yaml` (optimal params)
+- `models/{SYMBOL}_fallback_meta.json` (transfer learning metadata)
+
+### 3. Signal Engine (`engine/` — Rust)
+| Component | Responsibility | Key Interfaces |
+|-----------|---------------|----------------|
+| `bbw_zscore.rs` | Multi-timeframe BBW Z-Score computation | `compute_bbw_zscore_batched()` |
+| `regime_filter.rs` | ADX/Choppiness regime classification | `classify_regime()` |
+| `corr_detector.rs` | Dynamic baseline routing with hysteresis | `update()`, `classify_regime()` |
+| `ml_inference.rs` | ONNX runtime + Bayesian confidence shrinkage | `predict()`, `align_features()` |
+| `position_sizing.rs` | Kelly-ATR-liquidity adaptive sizing | `calculate_size()` |
+| `signal_router.rs` | Confluence logic + signal generation | `process_bar()` |
+
+**Key Structs**:
+```rust
+pub struct SignalInput { /* bar data + features */ }
+pub struct SignalOutput { signal, confidence, size_pct, sl, tp1, tp2, reason }
+pub enum SignalType { Flat, Long, Short }
+pub enum CorrelationRegime { StrongCoupled, WeakCoupled, Decoupling, Idiosyncratic, Transitioning }
+```
+
+### 4. Execution Bridge (`execution/`)
+| Component | Responsibility | Key Interfaces |
+|-----------|---------------|----------------|
+| `hl_execution.rs` | Nautilus Hyperliquid adapter wrapper | `submit_order()`, `cancel_order()` |
+| `config_swapper.py` | Atomic Redis-backed config updates | `swap_to_full_model()`, `_wait_for_ack()` |
+| `circuit_breakers.rs` | Loss streak, correlation break, liquidity drop | `check_circuit_breakers()` |
+| `exit_manager.rs` | Multi-stage exits: TP1/Z-decay/EMA trail | `manage_position()` |
+
+**Nautilus Integration**:
+```python
+# config_hyperliquid.py
+from nautilus_trader.adapters.hyperliquid.config import HyperliquidLiveClientConfig
+
+hl_config = HyperliquidLiveClientConfig(
+    wallet_address=os.getenv("HL_WALLET_ADDRESS"),
+    private_key=os.getenv("HL_PRIVATE_KEY"),
+    testnet=os.getenv("ENV_MODE") == "PAPER",
+)
+```
+
+### 5. Monitoring & Governance (`monitoring/`)
+| Component | Responsibility | Key Interfaces |
+|-----------|---------------|----------------|
+| `brier_monitor.py` | Live calibration error tracking | `record_prediction()`, `compute()` |
+| `kl_monitor.rs` | Feature distribution drift detection | `update()`, KL divergence calculation |
+| `metrics_exporter.py` | Prometheus gauges/histograms | `mft_brier_score`, `mft_kl_drift` |
+| `retrain_scheduler.py` | Weekly model retraining + rollback | `check_retrain_due()`, `trigger_retrain()` |
+
+**Alert Thresholds**:
+- Brier score > 0.22 → pause ML, fallback to rules
+- KL divergence > 0.15 → reduce size or pause
+- 4 consecutive losses → auto-pause 1 hour
+- Correlation < 0.70 → switch to idiosyncratic mode
+
+---
+
+## 📊 Data Pipeline Specification
+
+### Hyperliquid Data Sources
+| Endpoint | Method | Retention | Rate Limit | Usage |
+|----------|--------|-----------|------------|-------|
+| `/info` → `candles` | POST | Since 2022 | ~20 req/sec | 5m OHLCV |
+| `/info` → `trades` | POST | Since 2022 | ~20 req/sec | CVD + liquidations |
+| `/info` → `fundingHistory` | POST | Since launch | ~20 req/sec | Funding rate (8h → ffill) |
+| `/info` → `assetCtxs` | POST | Real-time | ~20 req/sec | OI proxy |
+| GraphQL Indexer | POST | Since launch | ~10 req/sec | Historical OI snapshots |
+
+### Backfill Performance Targets
+| Metric | Target | Measurement |
+|--------|--------|-------------|
+| Time to 6 months | < 2 hours | End-to-end script runtime |
+| API calls | < 1,200 total | Count of POST requests |
+| Data volume | < 150 MB Parquet | Compressed output size |
+| Continuity | 100% 5m intervals | Mode of timestamp diff |
+| Validation pass rate | 100% checks | `validate_hyperliquid_data()` |
+
+### Feature Engineering Rules
+```python
+# ALL non-OHLCV features MUST be lagged by 1 bar for training
+FEATURE_LAG_RULES = {
+    "cvd": 1, "cvd_delta": 1, "liquidations": 1,
+    "funding_rate": 1, "open_interest": 1, "atr": 1,
+    "bbw_z_5m": 1, "adx_14": 1, "choppiness_14": 1,
+    # OHLCV columns: no lag (bar-close data)
+}
+```
+
+---
+
+## ⚙️ Execution & Risk Specification
+
+### Order Routing (Hyperliquid-Native)
+```rust
+pub enum OrderType {
+    Limit { price: f64, post_only: bool },
+    Market { slippage_bps: u32 },
+    TWAP { duration_minutes: u32, slice_count: u32 },
+}
+
+pub fn select_order_type(profile: &AssetProfile, spread_pct: f64, urgency: f64) -> OrderType {
+    if spread_pct > 0.10 || urgency < 0.5 {
+        OrderType::Limit { price: 0.0, post_only: true }
+    } else if profile.avg_atr_15m_pct > 0.008 {
+        OrderType::TWAP { duration_minutes: 5, slice_count: 3 }
+    } else {
+        OrderType::Market { slippage_bps: 5 }
+    }
+}
+```
+
+### Multi-Stage Exit Logic
+| Stage | Trigger | Action | Rationale |
+|-------|---------|--------|-----------|
+| **TP1** | +1.5% move OR liquidity node hit | Close 30% | Lock baseline profit |
+| **TP2** | BBW Z drops below +1.0 (momentum decay) | Close 40% | Volatility contraction = fading edge |
+| **Trail** | Break below 21 EMA (15m) OR 0.8% drop from trail high | Close remainder | Capture extended moves, protect gains |
+| **Hard SL** | -0.8% from entry OR daily VWAP break | Full exit | Capital preservation |
+| **Time Stop** | 90 minutes without TP1 hit | Scratch trade | Avoid dead capital |
+
+### Circuit Breakers (Auto-Pause Conditions)
+```rust
+pub struct CircuitBreakerConfig {
+    pub max_consecutive_losses: u8,      // 4
+    pub max_drawdown_24h_pct: f64,       // 0.06
+    pub correlation_break_threshold: f64,// 0.70
+    pub liquidity_drop_threshold: f64,   // 0.40
+    pub funding_extreme_threshold: f64,  // 0.001 (0.1%)
+}
+
+pub fn check_circuit_breakers(state: &TradingState, config: &CircuitBreakerConfig) -> Option<BreakReason> {
+    if state.consecutive_losses >= config.max_consecutive_losses {
+        return Some(BreakReason::LossStreak);
+    }
+    if state.drawdown_24h >= config.max_drawdown_24h_pct {
+        return Some(BreakReason::MaxDrawdown);
+    }
+    if state.btc_correlation_1h < config.correlation_break_threshold {
+        return Some(BreakReason::CorrelationBreak);
+    }
+    // ... other checks
+    None
+}
+```
+
+---
+
+## 🚀 Deployment & Operations
+
+### Environment Setup
+```bash
+# .env
+export ENV_MODE=PAPER          # PAPER | LIVE
+export HL_WALLET_ADDRESS="0x..."
+export HL_PRIVATE_KEY="0x..."  # Use KMS in production
+export TRADER_ID="MFT_HL_01"
+export INITIAL_EQUITY="10000"
+export REDIS_URL="redis://localhost:6379/0"
+export PROMETHEUS_PORT="9090"
+
+# Install
+pip install "nautilus_trader[hyperliquid]" pyyaml prometheus-client
+cargo install --path engine/ --release
+
+# Backfill data
+python data/backfill_hyperliquid.py --symbol SOL --start 2024-01-01 --end 2024-07-01
+
+# Calibrate (optional: run weekly via cron)
+cargo run --release --bin calibrator -- --symbol SOL --auto-export
+
+# Run paper trading
+nautilus run live --config config_hyperliquid.py
+```
+
+### Cold-Start Bootstrap Protocol
+| Phase | Duration | Configuration | Risk Limit |
+|-------|----------|--------------|------------|
+| **Bootstrap** | Days 1-7 | Rule-only + transfer-learning ML fallback | 0.25% risk/trade, hard SL |
+| **Warm Calibration** | Days 8-21 | Partial backfill (30d) → train model → paper test | 0.5% risk, ML confidence cap 0.65 |
+| **Live Optimized** | Day 22+ | Full 6mo calibration → deploy full model | Scale to 1.0% risk, adaptive sizing |
+
+### Monitoring Dashboard (Grafana Panels)
+1. **Equity Curve**: Real-time PnL with drawdown markers
+2. **Signal Metrics**: Win rate, PF, Sharpe (rolling 100 trades)
+3. **ML Health**: Brier score, confidence distribution, rejection rate
+4. **Correlation Regime**: Current baseline, stability score, regime state
+5. **Drift Alerts**: KL divergence per feature, threshold breaches
+6. **Execution Stats**: Fill rate, slippage bps, order type distribution
+
+---
+
+## 🗓️ Development Roadmap
+
+### Phase 1: Foundation (Weeks 1-2)
+- [ ] Set up Rust workspace + Nautilus hyperliquid adapter
+- [ ] Implement Hyperliquid backfill script + validation
+- [ ] Build BBW Z-Score MTF engine (Rust)
+- [ ] Create basic signal router + Nautilus integration
+- [ ] Deploy paper trading on testnet
+
+### Phase 2: Edge Amplifiers (Weeks 3-4)
+- [ ] Add regime filter (ADX/Choppiness)
+- [ ] Implement liquidity sweep detection
+- [ ] Add lead-lag ROC + CVD flow features
+- [ ] Build multi-stage exit manager
+- [ ] Integrate circuit breakers
+
+### Phase 3: ML & Calibration (Weeks 5-6)
+- [ ] Implement LightGBM training pipeline (Python)
+- [ ] Build ONNX export + Rust inference module
+- [ ] Create SIMD-optimized backtester with walk-forward
+- [ ] Add transfer-learning fallback for new assets
+- [ ] Deploy Brier calibration monitor
+
+### Phase 4: Production Hardening (Weeks 7-8)
+- [ ] Implement dynamic correlation detector with hysteresis
+- [ ] Build atomic config swapper (Redis-backed)
+- [ ] Add KL-distance drift monitoring
+- [ ] Create Prometheus metrics exporter + Grafana dash
+- [ ] Run 50-trade paper validation → go live
+
+### Phase 5: Multi-Venue Expansion (Weeks 9+)
+- [ ] Abstract venue logic → config-driven routing
+- [ ] Add Binance adapter support (same signal engine)
+- [ ] Implement cross-venue liquidity routing
+- [ ] Build venue-agnostic universe screener
+- [ ] Scale to 5-10 assets across 2+ venues
+
+---
+
+## 📎 Appendix: Key Code Snippets
+
+### Rust Signal Input/Output
+```rust
+#[derive(Debug, Clone)]
+pub struct SignalInput {
+    pub timestamp: i64,
+    pub ohlcv: OHLCV,
+    pub cvd: f64,
+    pub cvd_delta: f32,
+    pub funding_rate: f32,
+    pub bbw_z_5m: f32,
+    pub bbw_z_15m: f32,
+    pub adx_14: f32,
+    pub choppiness_14: f32,
+    pub btc_correlation: f32,
+    pub regime: CorrelationRegime,
+}
+
+#[derive(Debug, Clone)]
+pub struct SignalOutput {
+    pub signal: SignalType,
+    pub confidence: f32,          // 0.0-1.0
+    pub position_size_pct: f32,   // risk % of equity
+    pub stop_loss: f64,
+    pub take_profit_1: f64,
+    pub take_profit_2: f64,
+    pub reason: String,
+}
+```
+
+### Nautilus Strategy Hook (Python)
+```python
+class MftSwingScalpStrategy(Strategy):
+    def on_bar(self, bar: Bar):
+        # Convert Nautilus Bar → Rust SignalInput
+        rust_input = map_bar_to_rust(bar, self.corr_detector, self.feature_cache)
+        
+        # Process through Rust engine
+        signal = self.rust_engine.process_bar(rust_input)
+        
+        # Execute if signal != Flat
+        if signal.signal != SignalType.Flat:
+            self.execute_signal(bar.instrument_id, signal)
+    
+    def execute_signal(self, instrument_id, signal):
+        # Apply circuit breakers
+        if not self.circuit_breakers.allow_trade():
+            return
+        
+        # Select order type based on spread/urgency
+        order_type = select_order_type(self.asset_profile, self.current_spread, signal.confidence)
+        
+        # Submit via Nautilus
+        order = self.order_factory.limit_order(
+            instrument_id=instrument_id,
+            order_side=OrderSide.BUY if signal.signal == SignalType.Long else OrderSide.SELL,
+            quantity=signal.position_size_pct * self.portfolio.equity / signal.stop_loss,
+            price=signal.take_profit_1 if signal.signal == SignalType.Long else signal.stop_loss,
+            time_in_force=TimeInForce.GTC,
+        )
+        self.submit_order(order)
+```
+
+### Atomic Config Swap (Redis)
+```python
+async def swap_to_full_model(asset: str, model_path: str) -> bool:
+    # 1. Acquire distributed lock
+    lock = await redis.set("mft:swap_lock", "1", nx=True, ex=30)
+    if not lock: return False
+    
+    try:
+        # 2. Generate new config
+        config = await generate_config(asset, model_path)
+        
+        # 3. Atomic Redis update
+        await redis.set("mft:active_config", json.dumps(config))
+        await redis.publish("mft:config_reload", json.dumps({"action": "reload"}))
+        
+        # 4. Wait for health ACK
+        ack = await wait_for_ack(timeout=15)
+        if not ack: await rollback(); return False
+        
+        return True
+    finally:
+        await redis.delete("mft:swap_lock")
+```
+
+---
+
+## ✅ Success Criteria
+
+| Metric | Target | Measurement |
+|--------|--------|-------------|
+| **Backfill Time** | < 2 hours for 6mo | Script runtime |
+| **Signal Latency** | < 2ms/bar | Rust `process_bar()` timing |
+| **ML Inference** | < 50µs | ONNX runtime benchmark |
+| **Paper Win Rate** | > 48% | First 50 trades |
+| **Profit Factor** | > 1.8 | Rolling 100 trades |
+| **Max Drawdown** | < 8% | Live equity curve |
+| **Config Swap Time** | < 500ms | Redis pub/sub + ACK |
+| **Drift Detection** | < 1 minute | KL monitor alert latency |
+
+---
+
+> 💡 **Final Note**: This spec is designed for **iterative delivery**. Start with Phase 1 (foundation) and deploy paper trading within 2 weeks. Each subsequent phase adds edge without breaking prior functionality. The architecture is venue-agnostic by design — Hyperliquid first, Binance next, infinite expansion beyond.
+
+**Next Step**: Initialize Git repo with this spec, create Phase 1 tickets, and begin implementation. 🚀
