@@ -1,2 +1,50 @@
-# Documentation
-DATA_PIPELINE_SCHEMA.md
+```
+# Logs and temp files
+*.log
+
+# Environment
+.env
+.env.local
+.env.*
+
+# Dependencies
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*.tmp
+
+# System
+.DS_Store
+Thumbs.db
+
+# Coverage
+.coverage
+coverage/
+htmlcov/
+
+# Python specific
+.Python
+*.so
+*.dylib
+*.dll
+
+# Rust specific (from circuit_breakers.rs changes)
+target/
+Cargo.lock
+
+# Tests
+.pytest_cache/
+.mypy_cache/
+```
